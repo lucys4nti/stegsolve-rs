@@ -29,6 +29,77 @@ cargo run --release
 cargo run --release -- challenge.png
 ```
 
+---
+
+## GUI Tutorial (6-Tab Interactive Suite)
+
+Drag and drop any file (**PNG**, corrupted PNG, **JPEG**, **GIF**, **BMP/WebP/TGA**, or **WAV**) anywhere onto the window — or click **`Open File...`** in the top bar. Use **`Fit`** / **`Zoom`** (`0.25x–12.0x`) and hover the viewport to inspect pixel `(x, y)` coordinates and raw RGBA values in the bottom status bar; click **`Export PNG...`** anytime to save the current view.
+
+| Tab | What It Shows & Main Controls | When to Use |
+| :--- | :--- | :--- |
+| **1. `Planes & Forensics`** | Flip through visual planes with **`< Prev`** / **`Next >`** or **`Left` / `Right` Arrow keys** (RGBA bits `7..0`, `RGB LSB Parity ((R^G^B) & 1)`, channel diffs, neighbor diff, PVD heatmap, `8x8` block entropy map, alpha mattes). Displays **Chi-Square PoV**, **LSB Matching (±1 HCF-COM)**, trailing EOF alerts (**`Send Trailing Bytes to Carver ->`**), and **Auto-LSB / Hilbert / XOR Hits**. | First stop for every image: spot hidden QR codes, faint text overlays, Chi-Square LSB anomalies, or trailing appended archives. |
+| **2. `PNG / CRC Lab`** | Corrupted PNGs auto-open here even when standard image viewers fail. Click **`Fix IHDR CRC32`**, **`Reorder IDAT Chunks`**, **`Recover Swapped PLTE Index Views (Gray / LSB)`**, or **`Save Repaired PNG...`**. Inspect chunk CRCs, `zTXt` text, **`Send IDAT Slack to Carver ->`**, **`Send Scanline Filter Bytes to Carver ->`**, and per-chunk **`Carve`**. For JPEGs, inspect markers, `COM`, `DQT Table LSBs`, post-EOI hits, and **Raw Huffman / DCT Coefficients** (`JSteg PoV`, `F5 ratio`, **`Send JSteg AC LSBs to Carver ->`**). | Broken dimensions (`IHDR` CRC mismatch), permuted `IDAT` chunks, camouflaged indexed `PLTE` palettes, PNG slack/filter bytes, or JPEG `DQT`/DCT/JSteg stego. |
+| **3. `LSB & Traversal`** | Toggle **`RGB Parity Mode ((R ^ G ^ B) & 1)`** or select exact **`R:` / `G:` / `B:` / `A:`** bits (`7..0`) and **`Channel Order`** (`RGBA`, `BGRA`, `ARGB`, `GBRA`). Pick **`Traversal`** (`Row-Major`, `Column-Major`, `Serpentine ZigZag`, `Inward Spiral`, `Hilbert Curve`, `Python random.shuffle (MT19937)`, `SplitMix64 PRNG Shuffle`) + optional **`PRNG Seed:`**. Run **`Extract`**, **`Extract PVD (Wu-Tsai)`**, **`Crack MT19937 Seed (0..20k + XOR)`**, **`Wordlist Crack (MT19937)...`**, then click **`Send to Carver ->`** or **`Save...`**. | Sequential LSB gives noise, Chi-Square flags a channel, or pixels were traversed in Hilbert/Spiral/MT19937 order. |
+| **4. `Carver & XOR`** | Automatically inspects raw files or payloads sent from other tabs (`Raw File Bytes`, `Extracted LSB`, `IDAT Zlib Slack`, `WAV PCM LSB Bytes`). Click **`Inflate Zlib @0x...`**, **`Carve & Save <Type> @0x...`**, **`Apply`** on single-byte XOR hits, enter an ASCII or `hex:DEADBEEF` key in **`Custom Repeating XOR`**, or run **`Crack Multi-Byte XOR (xortool)`**, **`Crack PRNG XOR Stream (0..200k)`**, **`Wordlist PRNG XOR...`**, **`Zero-Width / SNOW Decode`**, and **`Entropy Scan`**. | Extracting embedded ZIP/PNG/zlib files, breaking unknown multi-byte or CPython PRNG XOR encryption, or decoding whitespace stego. |
+| **5. `Combiner / GIF`** | **`Load Image B...`** to apply `XOR`, `AbsDiff`, `Add`, `Sub`, `AND`, `OR`, or `Amp` across two images; use **`Multi-Frame GIF Combiner`** (`OR`, `XOR`, `AND`, changing-pixel diff) across loaded GIF frames. | Dual-share cryptography/stego images or split QR codes/frames inside animated GIFs. |
+| **6. `WAV Stego`** | Drop any `.wav` file to render spectrograms live across **`View Mode`** (`Mono Mix`, `Left`, `Right`, `L - R Differential`, `Phase Spectrum`, `STFT Phase Diff`), **`FFT:`** (`512` / `1024` / `2048`), **`Log Frequency Axis`**, and **`dB Floor`**. Auto-runs **DTMF**, **Morse** (Mono & `L - R`), **FSK packet** detection, and **WAV PCM LSB Extractor** (`1`/`2`/`4` bits/sample -> **`Inspect WAV LSB in Carver/XOR ->`**). Includes **`SSTV Image Decoder`** (`Auto (VIS Header)`, `Martin M1`, `Scottie S1`, `Robot36` -> **`Decode SSTV`**). | Hidden spectrogram art, stereo phase-cancelled `L - R` DTMF/Morse, PCM LSB payloads, FSK packets, or SSTV radio images. |
+
+---
+
+## 3 Solved Examples (From [StegBench-300](https://github.com/lucys4nti/StegBench-300))
+
+### Example 1 — 4-Layer "Ultimate Nightmare" PNG (`286_nightmare_01/nightmare.png`)
+A PNG fails to open in standard viewers because its `IHDR` height was cropped, its `IDAT` chunks were shuffled out of order, and the flag is hidden inside Red-plane LSBs shuffled with CPython `random.shuffle` + XORed with `0x33`:
+
+1. **GUI path:**
+   - Open `nightmare.png` -> `stegsolve-rs` opens **`PNG / CRC Lab`** automatically and reports the `IHDR` CRC mismatch and un-inflatable `IDAT` stream.
+   - Click **`Fix IHDR CRC32`** (recovers `64x64`), then **`Reorder IDAT Chunks`** (un-shuffles `[1, 3, 0, 2]`).
+   - Switch to **`LSB & Traversal`**, leave **`R:` bit `0`** checked (`b/g/a = 0`), click **`Crack MT19937 Seed (0..20k + XOR)`** -> recovers `seed=3100 xor_key=0x33` and the flag.
+2. **CLI path:**
+   ```bash
+   stegsolve-rs inspect nightmare.png
+   stegsolve-rs repair-png nightmare.png --max-dim 4096 --out fixed.png
+   stegsolve-rs reorder-png fixed.png --out reordered.png
+   stegsolve-rs crack-seed reordered.png --bits r0 --min-seed 0 --max-seed 30000 --xor
+   # Output: [CRACKED] seed=3100 xor_key=0x33 -> flag{sb300_ult_286}...
+   ```
+
+### Example 2 — JPEG Quantization Table (`DQT`) LSBs & Raw Huffman DCT (`231_jpg_dqt_lsb_01/challenge.jpg`)
+A JPEG looks visually normal and has zero trailing bytes after `FF D9`, so basic strings/exif checks find nothing:
+
+1. **GUI path:**
+   - Open `challenge.jpg` and switch to **`PNG / CRC Lab`**.
+   - Under the JPEG forensics panel, inspect **`DQT Table LSBs`** and **`Raw Huffman / DCT Coefficients`** (click **`Send JSteg AC LSBs to Carver ->`** if JSteg AC coefficient LSBs are flagged).
+2. **CLI path:**
+   ```bash
+   stegsolve-rs inspect challenge.jpg
+   # Output: [JPEG DQT LSB ASCII] flag{sb300_231_jpeg}...
+
+   # For JSteg or coordinate-specific (u,v) quantized DCT extraction:
+   stegsolve-rs jpeg-dct challenge.jpg --jsteg --out jsteg.bin
+   ```
+
+### Example 3 — Stereo `L - R` Phase-Cancelled DTMF + Radio SSTV / FSK Audio (`176_dtmf_lr_01/challenge.wav`)
+A stereo WAV hides DTMF tones identically inverted between Left and Right channels (`L + R` mono sums cancel the signal out, hiding it from standard mono decoders):
+
+1. **GUI path:**
+   - Drop `challenge.wav` -> opens **`WAV Stego`** automatically.
+   - **Automated Audio Decoders** prints **`DTMF (Goertzel): 1175#70 (via L-R diff!)`** (and auto-checks Morse & FSK).
+   - Switch **`View Mode`** to **`L - R Differential`** to see the isolated tone pulses visually in the spectrogram (or use **`SSTV Image Decoder`** -> **`Decode SSTV`** for `Martin M1` / `Scottie S1` / `Robot36` audio transmissions).
+2. **CLI path:**
+   ```bash
+   stegsolve-rs audio-audit challenge.wav
+   # Output: Stereo L-R differential RMS: 0.24083
+   #         DTMF Digits (Mono): (none detected)
+   #         DTMF Digits (L-R Diff): 1175#70
+
+   stegsolve-rs spectrogram challenge.wav --mode diff --out diff_spec.png
+   stegsolve-rs sstv radio.wav --mode auto --out sstv_decoded.png
+   stegsolve-rs fsk packet.wav --out fsk_decoded.txt
+   ```
+
+---
+
 ### Headless CTF CLI
 ```bash
 # 1. Deep inspect (PNG/JPEG markers, IDAT slack/filter bytes, Chi2, ±1 HCF-COM, GIF delays, Auto-LSB)
