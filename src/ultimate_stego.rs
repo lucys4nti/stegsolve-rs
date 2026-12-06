@@ -450,14 +450,24 @@ pub fn detect_text_stego(raw: &[u8]) -> Vec<TextStegoHit> {
         }
     }
 
-    // 2. SNOW trailing whitespace (`' '` vs `'\t'` at line endings)
+    // 2. SNOW trailing whitespace (`' '` = 0, `'\t'` = 1 at line endings)
+    // Only treat file as SNOW if at least one line ends with a tab (so ordinary trailing spaces don't false-trigger),
+    // then include all non-empty trailing space/tab runs (so `0000` four-space nibbles aren't dropped!).
+    let line_tails: Vec<&str> = text
+        .lines()
+        .map(|line| {
+            let trimmed_end = line.trim_end_matches([' ', '\t']);
+            &line[trimmed_end.len()..]
+        })
+        .collect();
+    let has_tab_tail = line_tails.iter().any(|t| t.contains('\t'));
     let mut ws_bits = Vec::new();
-    for line in text.lines() {
-        let trimmed_end = line.trim_end_matches([' ', '\t']);
-        let tail = &line[trimmed_end.len()..];
-        if tail.contains('\t') {
-            for ch in tail.chars() {
-                ws_bits.push(if ch == '\t' { 1u8 } else { 0u8 });
+    if has_tab_tail {
+        for tail in line_tails {
+            if !tail.is_empty() {
+                for ch in tail.chars() {
+                    ws_bits.push(if ch == '\t' { 1u8 } else { 0u8 });
+                }
             }
         }
     }

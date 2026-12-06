@@ -174,7 +174,7 @@ pub fn analyze_jpeg(raw: &[u8]) -> Option<JpegForensicsReport> {
         pos += 2 + seg_len;
     }
 
-    // Check DQT LSBs and raw ASCII
+    // Check DQT LSBs (check for printable runs or CTF flags anywhere inside DQT LSB stream)
     let mut dqt_tables_lsb_ascii = None;
     if dqt_raw_bytes.len() >= 64 {
         let bits: Vec<u8> = dqt_raw_bytes.iter().map(|&b| b & 1).collect();
@@ -182,8 +182,9 @@ pub fn analyze_jpeg(raw: &[u8]) -> Option<JpegForensicsReport> {
             .chunks_exact(8)
             .map(|c| c.iter().fold(0u8, |acc, &bit| (acc << 1) | bit))
             .collect();
+        let flag_hits = scan_magic_signatures(&bytes);
         let p_cnt = bytes.iter().filter(|&&b| (0x20..=0x7E).contains(&b)).count();
-        if p_cnt >= 5 && p_cnt * 2 >= bytes.len().max(1) {
+        if !flag_hits.is_empty() || (p_cnt >= 5 && p_cnt * 2 >= bytes.len().max(1)) {
             dqt_tables_lsb_ascii = Some(ascii_preview(&bytes));
         }
     }
