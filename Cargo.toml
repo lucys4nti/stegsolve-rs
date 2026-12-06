@@ -1,10 +1,10 @@
 [package]
 name = "stegsolve-rs"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 description = "Modern, fast Rust replacement for Stegsolve (GUI + CLI): bit-plane viewer, LSB extractor, dual-image combiners, GIF frames, metadata/trailing-byte audit, and WAV spectrograms."
 license = "MIT"
-repository = "https://github.com/Dawiddym-cyber/stegsolve-rs"
+repository = "https://github.com/lucys4nti/stegsolve-rs"
 keywords = ["ctf", "steganography", "forensics", "stegsolve", "cybersecurity"]
 categories = ["command-line-utilities", "multimedia::images"]
 

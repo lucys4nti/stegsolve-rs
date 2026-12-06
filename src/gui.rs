@@ -103,6 +103,13 @@ pub struct StegSolveApp {
     wav_lsb_bits: usize,
     wav_lsb_runs: Vec<String>,
 
+    // Optional automated showcase screenshot capture (only active if STEGSOLVE_DEMO_DIR is set)
+    demo_out_dir: Option<PathBuf>,
+    demo_root: PathBuf,
+    demo_step: usize,
+    demo_wait: u8,
+    demo_waiting_shot: bool,
+
     status_msg: String,
 }
 
@@ -157,6 +164,13 @@ impl StegSolveApp {
             sstv_mode: SstvMode::Auto,
             wav_lsb_bits: 1,
             wav_lsb_runs: Vec::new(),
+            demo_out_dir: std::env::var_os("STEGSOLVE_DEMO_DIR").map(PathBuf::from),
+            demo_root: std::env::var_os("STEGSOLVE_DEMO_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("../StegBench-300")),
+            demo_step: 0,
+            demo_wait: 3,
+            demo_waiting_shot: false,
             status_msg: "Ready".to_string(),
         };
 
@@ -350,6 +364,7 @@ impl StegSolveApp {
                         self.status_msg =
                             format!("IHDR CRC matched & repaired dimensions to {w}x{h}!");
                     } else {
+                        self.broken_png_bytes = self.repaired_png_bytes.clone();
                         self.status_msg = format!(
                             "CRC matched {w}x{h}, patched bytes (use Save Repaired PNG to inspect)"
                         );
@@ -365,8 +380,9 @@ impl StegSolveApp {
 
     fn run_idat_reorder(&mut self, ctx: &egui::Context) {
         let raw_opt = self
-            .broken_png_bytes
+            .repaired_png_bytes
             .clone()
+            .or_else(|| self.broken_png_bytes.clone())
             .or_else(|| self.audit.as_ref().map(|a| a.raw_bytes.clone()));
         let Some(raw) = raw_opt else {
             self.status_msg = "No PNG loaded".to_string();
@@ -476,6 +492,110 @@ impl StegSolveApp {
         self.mode_idx = next as usize;
         self.refresh_plane_view(Some(ctx));
     }
+
+    fn apply_demo_scene(&mut self, ctx: &egui::Context) {
+        let sb = self.demo_root.clone();
+        match self.demo_step {
+            0 => {
+                let p = sb.join("challenges/01_lsb_channels/001_r0/challenge.png");
+                self.open_any_file(&p);
+                self.tab = ActiveTab::Planes;
+                self.mode_idx = 0;
+                self.refresh_plane_view(Some(ctx));
+            }
+            1 => {
+                if let Some(idx) = self.modes.iter().position(|m| matches!(m, PlaneMode::RedBit(0))) {
+                    self.mode_idx = idx;
+                    self.refresh_plane_view(Some(ctx));
+                }
+            }
+            2 => {
+                if let Some(idx) = self.modes.iter().position(|m| matches!(m, PlaneMode::BlockEntropyMap)) {
+                    self.mode_idx = idx;
+                    self.refresh_plane_view(Some(ctx));
+                }
+            }
+            3 => {
+                let p = sb.join("hard_100/19_ultimate_nightmares/286_nightmare_01/nightmare.png");
+                self.open_any_file(&p);
+                self.tab = ActiveTab::PngLab;
+            }
+            4 => {
+                self.run_png_crc_repair(ctx);
+                self.run_idat_reorder(ctx);
+                self.tab = ActiveTab::PngLab;
+            }
+            5 => {
+                self.tab = ActiveTab::Extractor;
+                self.lsb_cfg = LsbConfig {
+                    r_mask: 1,
+                    g_mask: 0,
+                    b_mask: 0,
+                    a_mask: 0,
+                    ..LsbConfig::default()
+                };
+                if let Some(frame) = self.frames.get(self.frame_idx).cloned() {
+                    if let Some(hit) = crack_mt19937_lsb_seed(&frame, &self.lsb_cfg, 0, 5000, true, 64) {
+                        self.prng_seed_str = hit.seed_label.clone();
+                        self.traversal_preset = 5;
+                        self.extracted_ascii = ascii_preview(&hit.bytes);
+                        self.extracted_runs = extract_printable_runs(&hit.bytes, 4);
+                        self.extracted_bytes = hit.bytes;
+                        self.status_msg = format!(
+                            "CRACKED MT19937 seed={} xor=0x{:02X}!",
+                            hit.seed_label, hit.xor_key
+                        );
+                    }
+                }
+            }
+            6 => {
+                let p = sb.join("hard_100/15_jpeg_forensics/231_jpg_dqt_lsb_01/challenge.jpg");
+                self.open_any_file(&p);
+                self.tab = ActiveTab::PngLab;
+            }
+            7 => {
+                self.tab = ActiveTab::Carver;
+                let pt = b"Here is an intercepted DEFCON transmission with clear English statistics. Inside this ciphertext sits flag{x0rt00l_kas1sk1_i0c_solved} ready for extraction! Additional English prose helps Kasiski Index of Coincidence lock onto key length seven.";
+                let key = b"DEFCON!";
+                let ct: Vec<u8> = pt.iter().enumerate().map(|(i, &b)| b ^ key[i % key.len()]).collect();
+                self.send_to_carver("Encrypted Payload", ct);
+                let cands = crack_repeating_xor(&self.carver_bytes, 40, 5);
+                if let Some(first) = cands.first() {
+                    self.status_msg = format!(
+                        "IoC XOR found key len={} (score={})!",
+                        first.key.len(),
+                        first.score
+                    );
+                }
+                self.multi_xor_top = cands;
+            }
+            8 => {
+                let p = sb.join("challenges/09_animated_gif/147_gif_multiframe_or_02/challenge.gif");
+                self.open_any_file(&p);
+                self.tab = ActiveTab::Combiner;
+                self.multi_frame_op = MultiFrameOp::MaxDiff;
+                if let Some(out) = combine_all_frames(&self.frames, MultiFrameOp::MaxDiff) {
+                    self.upload_texture(ctx, &out);
+                    self.rendered_rgba = Some(out);
+                    self.status_msg = format!(
+                        "Combined {} frames ({})",
+                        self.frames.len(),
+                        MultiFrameOp::MaxDiff.label()
+                    );
+                }
+            }
+            9 => {
+                let p = sb.join("challenges/11_wav_dtmf_morse/176_dtmf_lr_01/challenge.wav");
+                self.open_any_file(&p);
+                self.tab = ActiveTab::Spectrogram;
+                self.spec_opts.mode = AudioViewMode::LeftMinusRight;
+                self.rerender_spectrogram(Some(ctx));
+            }
+            _ => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
 }
 
 fn parse_xor_key_input(raw: &str) -> Vec<u8> {
@@ -492,6 +612,47 @@ fn parse_xor_key_input(raw: &str) -> Vec<u8> {
 
 impl eframe::App for StegSolveApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(out_dir) = self.demo_out_dir.clone() {
+            let mut captured = None;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Screenshot { image, .. } = ev {
+                        captured = Some(image.clone());
+                    }
+                }
+            });
+            if let Some(img) = captured {
+                let _ = std::fs::create_dir_all(&out_dir);
+                let out_path = out_dir.join(format!("shot_{:02}.png", self.demo_step));
+                let _ = image::save_buffer(
+                    &out_path,
+                    img.as_raw(),
+                    img.width() as u32,
+                    img.height() as u32,
+                    image::ColorType::Rgba8,
+                );
+                self.demo_waiting_shot = false;
+                self.demo_step += 1;
+                self.demo_wait = 3;
+                ctx.request_repaint();
+            } else if !self.demo_waiting_shot {
+                if self.demo_wait == 3 {
+                    self.apply_demo_scene(ctx);
+                }
+                if self.demo_step <= 9 {
+                    if self.demo_wait == 0 {
+                        self.demo_waiting_shot = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                            egui::UserData::default(),
+                        ));
+                    } else {
+                        self.demo_wait -= 1;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
+
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if let Some(first) = dropped.first() {
             if let Some(p) = &first.path {
@@ -578,7 +739,7 @@ impl eframe::App for StegSolveApp {
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 ActiveTab::Planes => {
                     ui.heading("Bit Planes & Spatial Views");
-                    ui.label("Left/Right arrows flip all 47 modes.");
+                    ui.label(format!("Left/Right arrows flip all {} modes.", self.modes.len()));
                     ui.horizontal(|ui| {
                         if ui.button("< Prev").clicked() && !self.frames.is_empty() {
                             self.step_mode(-1, ctx);

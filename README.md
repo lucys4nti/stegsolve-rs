@@ -2,6 +2,19 @@
 
 A fast, battle-tested **Rust** replacement for `Stegsolve.jar` — engineered for **ultimate / insane CTF steganography & forensics challenges** where legacy viewers, `zsteg`, and basic CLI scripts fall short. Zero Java runtime required.
 
+<p align="center">
+  <img src="assets/demo.gif" alt="stegsolve-rs 6-tab GUI demo across bit planes, broken PNG CRC/IDAT repair, MT19937 cracking, JPEG DQT/DCT, multi-byte XOR, GIF combiner, and WAV L-R spectrogram" width="100%" />
+</p>
+
+## Download Prebuilt Binaries (Windows / Linux / macOS)
+
+Grab standalone binaries (zero Rust or Java install required) from the [**Latest GitHub Release**](https://github.com/lucys4nti/stegsolve-rs/releases/latest):
+
+- **Windows (x64):** `stegsolve-rs-windows-x86_64.zip` (`stegsolve-rs.exe` — double-click to launch GUI, or run CLI subcommands)
+- **Linux (x64):** `stegsolve-rs-linux-x86_64.tar.gz` (`tar xzf ... && chmod +x stegsolve-rs`)
+- **macOS (Apple Silicon M1/M2/M3/M4):** `stegsolve-rs-macos-arm64.tar.gz`
+- **macOS (Intel x64):** `stegsolve-rs-macos-x86_64.tar.gz`
+
 ## Ultimate CTF Capabilities
 
 | Challenge Vector | How `stegsolve-rs` Solves It |
