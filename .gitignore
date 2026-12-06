@@ -8,3 +8,5 @@ planes_out/
 *.wav
 *.bin
 !docs/**/*.png
+!assets/
+!assets/**
