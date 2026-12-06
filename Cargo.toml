@@ -1,0 +1,25 @@
+[package]
+name = "stegsolve-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Modern, fast Rust replacement for Stegsolve (GUI + CLI): bit-plane viewer, LSB extractor, dual-image combiners, GIF frames, metadata/trailing-byte audit, and WAV spectrograms."
+license = "MIT"
+repository = "https://github.com/Dawiddym-cyber/stegsolve-rs"
+keywords = ["ctf", "steganography", "forensics", "stegsolve", "cybersecurity"]
+categories = ["command-line-utilities", "multimedia::images"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+flate2 = "1.0"
+hound = "3.5"
+image = "0.25"
+rayon = "1.10"
+rfd = "0.15"
+rustfft = "6.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

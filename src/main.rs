@@ -1,0 +1,778 @@
+mod audio;
+mod crypto_carve;
+mod ctf_image;
+mod engine;
+mod gui;
+mod jpeg_forensics;
+mod png_forensics;
+mod ultimate_stego;
+
+use audio::{
+    AudioViewMode, SpectrogramOptions, decode_wav_dtmf, decode_wav_morse, extract_wav_lsb,
+    generate_wav_spectrogram_with_opts, load_wav_data,
+};
+use clap::{Parser, Subcommand};
+use crypto_carve::{
+    bruteforce_single_byte_xor, decode_bitstring_ascii, scan_magic_signatures,
+};
+use ctf_image::{MultiFrameOp, PixelTraversal, combine_all_frames};
+use engine::{
+    CombineOp, LsbConfig, PlaneMode, auto_scan_lsb, combine_images, extract_lsb_bytes,
+    extract_printable_runs, load_image_frames, render_plane,
+};
+use jpeg_forensics::analyze_jpeg;
+use png_forensics::{
+    analyze_png, audit_gif_delays, bruteforce_ihdr_dimensions, recover_indexed_png_views,
+    reorder_shuffled_idat_png, repair_png_ihdr,
+};
+use rayon::prelude::*;
+use std::path::PathBuf;
+use ultimate_stego::{
+    crack_mt19937_lsb_seed, crack_mt19937_xor_stream, detect_text_stego, extract_pvd_bytes,
+    scan_binary_entropy,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "stegsolve-rs",
+    version,
+    about = "Battle-tested CTF steganography & forensics suite in Rust (GUI + headless CLI)."
+)]
+struct Cli {
+    /// Optional image or WAV file to open directly in GUI mode
+    file: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Deep inspect: PNG/JPEG markers, CRC mismatches, IDAT slack, filter bytes, Chi2, LSB matching (±1), GIF delays & Auto-LSB
+    Inspect { file: PathBuf },
+    /// Brute-force corrupted PNG IHDR width/height against CRC32 and repair the PNG
+    RepairPng {
+        file: PathBuf,
+        #[arg(long, default_value_t = 4096)]
+        max_dim: u32,
+        #[arg(long, default_value = "repaired.png")]
+        out: PathBuf,
+    },
+    /// Reorder shuffled PNG IDAT chunks using incremental zlib stream permutation search
+    ReorderPng {
+        file: PathBuf,
+        #[arg(long, default_value = "reordered.png")]
+        out: PathBuf,
+    },
+    /// Defeat swapped/camouflaged PLTE palettes by rendering raw PNG color-type 3 index maps
+    RecoverPalette {
+        file: PathBuf,
+        #[arg(long, default_value = "palette_gray.png")]
+        out_gray: PathBuf,
+        #[arg(long, default_value = "palette_lsb.png")]
+        out_lsb: PathBuf,
+    },
+    /// Export all bit-planes, RGB parity, channel diffs, PVD edges & entropy heatmaps in parallel
+    Planes {
+        file: PathBuf,
+        #[arg(long, default_value = "planes_out")]
+        out: PathBuf,
+    },
+    /// Extract LSB bytes (supports row, col, zigzag, spiral, hilbert, Python MT19937 seed, SplitMix, RGB parity)
+    Extract {
+        file: PathBuf,
+        #[arg(long, default_value = "r0,g0,b0")]
+        bits: String,
+        #[arg(long, default_value = "rgba")]
+        order: String,
+        #[arg(long)]
+        col_major: bool,
+        #[arg(long, default_value = "row")]
+        traversal: String,
+        #[arg(long, default_value_t = 1337)]
+        seed: u64,
+        #[arg(long)]
+        rgb_parity: bool,
+        #[arg(long)]
+        lsb_bytes: bool,
+        #[arg(long)]
+        xor_bruteforce: bool,
+        #[arg(long)]
+        carve: bool,
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: usize,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Multi-core CPython random.seed(N) MT19937 LSB seed cracker (with optional 1-byte XOR diff match)
+    CrackSeed {
+        file: PathBuf,
+        #[arg(long, default_value = "b0")]
+        bits: String,
+        #[arg(long, default_value = "rgba")]
+        order: String,
+        #[arg(long, default_value_t = 0)]
+        min_seed: u64,
+        #[arg(long, default_value_t = 20000)]
+        max_seed: u64,
+        #[arg(long)]
+        xor: bool,
+        #[arg(long, default_value_t = 64)]
+        prefix_bytes: usize,
+    },
+    /// Multi-core CPython random.getrandbits(8) PRNG XOR keystream seed cracker against known flag prefixes
+    CrackPrngXor {
+        file: PathBuf,
+        #[arg(long, default_value = "flag{")]
+        prefix: String,
+        #[arg(long, default_value_t = 0)]
+        min_seed: u64,
+        #[arg(long, default_value_t = 200000)]
+        max_seed: u64,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Extract Pixel Value Differencing (Wu-Tsai PVD) hidden bytes across consecutive horizontal pixels
+    Pvd {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        channel: usize,
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: usize,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Sliding-window Shannon entropy anomaly scanner for encrypted/compressed blocks
+    Entropy {
+        file: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        window: usize,
+    },
+    /// Detect & decode Unicode zero-width steganography (200B/200C/200D/FEFF) and SNOW trailing whitespace
+    TextStego { file: PathBuf },
+    /// Scan raw file or extracted payload for embedded magic headers, zlib streams, flags, bitstrings & XOR keys
+    Carve { file: PathBuf },
+    /// Combine two images (xor, absdiff, add, sub, and, or, amp)
+    Combine {
+        img_a: PathBuf,
+        img_b: PathBuf,
+        #[arg(long, default_value = "xor")]
+        op: String,
+        #[arg(long, default_value = "combined.png")]
+        out: PathBuf,
+    },
+    /// Combine all frames of a multi-frame GIF (xor, or, and, diff)
+    FramesCombine {
+        gif: PathBuf,
+        #[arg(long, default_value = "or")]
+        op: String,
+        #[arg(long, default_value = "frames_combined.png")]
+        out: PathBuf,
+    },
+    /// Render a WAV spectrogram (mono, left, right, diff, phase, phasediff)
+    Spectrogram {
+        wav: PathBuf,
+        #[arg(long, default_value_t = 1024)]
+        fft: usize,
+        #[arg(long, default_value = "mono")]
+        mode: String,
+        #[arg(long)]
+        log: bool,
+        #[arg(long, default_value_t = -90.0)]
+        min_db: f32,
+        #[arg(long, default_value = "spectrogram.png")]
+        out: PathBuf,
+    },
+    /// Analyze WAV audio for hidden DTMF tones, Morse code, L-R diff energy, and PCM LSB payloads
+    AudioAudit {
+        wav: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        lsb_bits: usize,
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: usize,
+        #[arg(long)]
+        out_lsb: Option<PathBuf>,
+    },
+}
+
+fn parse_bits_arg(spec: &str) -> (u8, u8, u8, u8) {
+    let (mut r, mut g, mut b, mut a) = (0u8, 0u8, 0u8, 0u8);
+    for token in spec.split(',') {
+        let t = token.trim().to_ascii_lowercase();
+        if t.len() < 2 {
+            continue;
+        }
+        let bit: u8 = match t[1..].parse() {
+            Ok(v) if v < 8 => v,
+            _ => continue,
+        };
+        match &t[0..1] {
+            "r" => r |= 1 << bit,
+            "g" => g |= 1 << bit,
+            "b" => b |= 1 << bit,
+            "a" => a |= 1 << bit,
+            _ => {}
+        }
+    }
+    (r, g, b, a)
+}
+
+fn parse_channel_order(order: &str) -> [usize; 4] {
+    match order.to_ascii_lowercase().as_str() {
+        "bgr" | "bgra" => [2, 1, 0, 3],
+        "argb" => [3, 0, 1, 2],
+        "gbr" | "gbra" => [1, 2, 0, 3],
+        _ => [0, 1, 2, 3],
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        None => {
+            let options = eframe::NativeOptions {
+                viewport: eframe::egui::ViewportBuilder::default()
+                    .with_inner_size([1360.0, 860.0])
+                    .with_drag_and_drop(true),
+                ..Default::default()
+            };
+            let initial = cli.file.clone();
+            eframe::run_native(
+                "stegsolve-rs — CTF Steganography & Forensics Suite",
+                options,
+                Box::new(move |_cc| Ok(Box::new(gui::StegSolveApp::new(initial)))),
+            )?;
+        }
+        Some(Commands::Inspect { file }) => {
+            println!("File: {}", file.display());
+            let loaded = load_image_frames(&file);
+            let raw_fallback = if loaded.is_err() {
+                std::fs::read(&file)?
+            } else {
+                Vec::new()
+            };
+
+            let (png_rep, jpeg_rep, gif_rep) = match &loaded {
+                Ok((frames, audit)) => {
+                    println!(
+                        "Format: {} | Dimensions: {}x{} | Frames: {} | Size: {} bytes",
+                        audit.format_name,
+                        audit.width,
+                        audit.height,
+                        frames.len(),
+                        audit.file_size
+                    );
+                    println!("Trailing bytes after EOF: {}", audit.trailing_bytes);
+                    if audit.trailing_bytes > 0 {
+                        println!("Trailing preview: {}", audit.trailing_preview);
+                    }
+                    if !audit.chi_square.is_empty() {
+                        println!("Chi-Square LSB Steganalysis (PoV):");
+                        for c in &audit.chi_square {
+                            println!(
+                                "  - {:5}: chi2_25%={:.2} chi2_full={:.2} lsb1={:.1}% -> {}",
+                                c.channel_name,
+                                c.chi_sq_prefix25,
+                                c.chi_sq_full,
+                                c.lsb_bias_ratio * 100.0,
+                                c.verdict
+                            );
+                        }
+                    }
+                    if !audit.lsb_matching.is_empty() {
+                        println!("LSB Matching (±1 HCF-COM) Diagnostic:");
+                        for m in &audit.lsb_matching {
+                            println!(
+                                "  - {:5}: hcf_com={:.2} adj_even={:.1}% -> {}",
+                                m.channel_name,
+                                m.hcf_com,
+                                m.adj_even_ratio * 100.0,
+                                m.verdict
+                            );
+                        }
+                    }
+                    for ts in &audit.text_stego {
+                        println!("[{}] ({}): {}", ts.kind, ts.mapping, ts.decoded);
+                    }
+                    (
+                        audit.png_report.clone(),
+                        audit.jpeg_report.clone(),
+                        audit.gif_delays.clone(),
+                    )
+                }
+                Err(e) => {
+                    println!("Pixel decode warning (running raw structural forensics): {e}");
+                    if let Some((rw, rh)) = bruteforce_ihdr_dimensions(&raw_fallback, 8192, 2000) {
+                        println!("IHDR CRC Match Found! Suggested true dimensions: {rw}x{rh} (run `repair-png`)");
+                    }
+                    (
+                        analyze_png(&raw_fallback),
+                        analyze_jpeg(&raw_fallback),
+                        audit_gif_delays(&raw_fallback),
+                    )
+                }
+            };
+
+            if let Some(ref png) = png_rep {
+                println!("PNG Chunks ({}):", png.chunks.len());
+                for ch in &png.chunks {
+                    let crc_tag = if ch.crc_valid { "OK" } else { "CRC MISMATCH!" };
+                    let note = ch.decoded_note.as_deref().unwrap_or("");
+                    println!(
+                        "  [{}] @0x{:X} {} ({} B) [{}] {}",
+                        ch.index, ch.offset, ch.kind, ch.length, crc_tag, note
+                    );
+                }
+                if png.idat_zlib_failed {
+                    println!("ALERT: IDAT zlib stream failed to inflate — IDAT chunks may be shuffled! Run `reorder-png`.");
+                }
+                if !png.plte_entries.is_empty() && !png.plte_lsb_preview.is_empty() {
+                    println!("PLTE Palette LSBs: {}", png.plte_lsb_preview);
+                }
+                if !png.idat_slack_bytes.is_empty() {
+                    println!(
+                        "ALERT: {} slack bytes after zlib stream inside IDAT!",
+                        png.idat_slack_bytes.len()
+                    );
+                    println!(
+                        "  IDAT Slack Preview: {}",
+                        crypto_carve::ascii_preview(&png.idat_slack_bytes[..png.idat_slack_bytes.len().min(120)])
+                    );
+                    for m in scan_magic_signatures(&png.idat_slack_bytes) {
+                        println!("  [IDAT Slack {}] {}: {}", m.kind, m.details, m.preview);
+                    }
+                    if let Some(xor_best) = bruteforce_single_byte_xor(&png.idat_slack_bytes, 1).into_iter().next() {
+                        if xor_best.key[0] != 0 && xor_best.score >= 4500 {
+                            println!(
+                                "  [IDAT Slack XOR 0x{:02X}] {}",
+                                xor_best.key[0], xor_best.preview
+                            );
+                        }
+                    }
+                }
+                if let Some(ref raw_f) = png.filter_raw_ascii {
+                    println!("IDAT Scanline Filter-Byte ASCII: {raw_f}");
+                }
+                if let Some(ref bit_f) = png.filter_bitstream_ascii {
+                    println!("IDAT Scanline Filter-Byte Bitstream: {bit_f}");
+                }
+                if png.apng_frames_count > 0 {
+                    println!("APNG fcTL frames detected: {}", png.apng_frames_count);
+                }
+            }
+
+            if let Some(ref jpg) = jpeg_rep {
+                println!(
+                    "JPEG Markers ({}, EOI count={}):",
+                    jpg.markers.len(),
+                    jpg.embedded_eoi_count
+                );
+                for mk in &jpg.markers {
+                    println!("  @0x{:X} {} ({} B) {}", mk.offset, mk.name, mk.length, mk.note);
+                }
+                for c in &jpg.com_comments {
+                    println!("  [JPEG COM] {c}");
+                }
+                if let Some(ref dqt) = jpg.dqt_tables_lsb_ascii {
+                    println!("  [JPEG DQT LSB ASCII] {dqt}");
+                }
+                for h in &jpg.post_eoi_hits {
+                    println!("  [JPEG Post-EOI {}] {}: {}", h.kind, h.details, h.preview);
+                }
+                for ts in &jpg.text_stego_hits {
+                    println!("  [JPEG TextStego {} ({})]: {}", ts.kind, ts.mapping, ts.decoded);
+                }
+            }
+
+            if let Some(ref gd) = gif_rep {
+                println!(
+                    "GIF Frame Delays ({} frames, distinct {:?} ms): {:?}",
+                    gd.delays_ms.len(),
+                    gd.distinct_ms,
+                    &gd.delays_ms[..gd.delays_ms.len().min(32)]
+                );
+                for cand in &gd.decoded_candidates {
+                    println!("  [GIF Timing Candidate] {cand}");
+                }
+            }
+
+            if let Ok((ref frames, _)) = loaded {
+                let hits = auto_scan_lsb(&frames[0]);
+                if hits.is_empty() {
+                    println!("Auto-LSB scan: no obvious printable ASCII/magic hits found.");
+                } else {
+                    println!("Auto-LSB scan hits:");
+                    for (preset, runs) in hits {
+                        println!("  [{preset}]");
+                        for r in runs {
+                            println!("    {r}");
+                        }
+                    }
+                }
+            }
+        }
+        Some(Commands::RepairPng { file, max_dim, out }) => {
+            let raw = std::fs::read(&file)?;
+            let found = bruteforce_ihdr_dimensions(&raw, max_dim.saturating_mul(4), max_dim)
+                .ok_or("Could not find matching Width/Height for stored IHDR CRC within search range")?;
+            println!("Found matching IHDR dimensions for CRC: {}x{}", found.0, found.1);
+            let repaired = repair_png_ihdr(&raw, found.0, found.1)?;
+            std::fs::write(&out, &repaired)?;
+            println!("Saved repaired PNG to {}", out.display());
+        }
+        Some(Commands::ReorderPng { file, out }) => {
+            let raw = std::fs::read(&file)?;
+            let (rebuilt, order) = reorder_shuffled_idat_png(&raw)?;
+            std::fs::write(&out, &rebuilt)?;
+            println!("Reordered IDAT chunks {:?} -> {}", order, out.display());
+        }
+        Some(Commands::RecoverPalette {
+            file,
+            out_gray,
+            out_lsb,
+        }) => {
+            let raw = std::fs::read(&file)?;
+            let (gray, lsb) = recover_indexed_png_views(&raw)
+                .ok_or("File must be an 8-bit non-interlaced indexed PNG (color_type=3)")?;
+            gray.save(&out_gray)?;
+            lsb.save(&out_lsb)?;
+            println!(
+                "Saved indexed palette recovery maps to {} and {}",
+                out_gray.display(),
+                out_lsb.display()
+            );
+        }
+        Some(Commands::Planes { file, out }) => {
+            let (frames, _) = load_image_frames(&file)?;
+            std::fs::create_dir_all(&out)?;
+            let modes = PlaneMode::all();
+            let base = &frames[0];
+            modes.par_iter().for_each(|m| {
+                let img = render_plane(base, *m);
+                let dst = out.join(format!("{}.png", m.slug()));
+                let _ = img.save(dst);
+            });
+            println!("Exported {} planes to {}", modes.len(), out.display());
+        }
+        Some(Commands::Extract {
+            file,
+            bits,
+            order,
+            col_major,
+            traversal,
+            seed,
+            rgb_parity,
+            lsb_bytes,
+            xor_bruteforce,
+            carve,
+            max_bytes,
+            out,
+        }) => {
+            let (frames, _) = load_image_frames(&file)?;
+            let (r_mask, g_mask, b_mask, a_mask) = parse_bits_arg(&bits);
+            let trav = if col_major {
+                PixelTraversal::ColumnMajor
+            } else {
+                PixelTraversal::from_name(&traversal, seed)
+                    .ok_or_else(|| format!("Unknown traversal '{traversal}'"))?
+            };
+            let cfg = LsbConfig {
+                r_mask,
+                g_mask,
+                b_mask,
+                a_mask,
+                channel_order: parse_channel_order(&order),
+                msb_first_bytes: !lsb_bytes,
+                traversal: trav,
+                rgb_parity_mode: rgb_parity,
+                max_bytes,
+                ..Default::default()
+            };
+            let bytes = extract_lsb_bytes(&frames[0], &cfg);
+            if let Some(out_path) = out {
+                std::fs::write(&out_path, &bytes)?;
+                println!("Saved {} bytes to {}", bytes.len(), out_path.display());
+            }
+            for run in extract_printable_runs(&bytes, 5).into_iter().take(25) {
+                println!("{run}");
+            }
+            if carve {
+                for hit in scan_magic_signatures(&bytes) {
+                    println!("[CARVE {}] {}: {}", hit.kind, hit.details, hit.preview);
+                }
+            }
+            if xor_bruteforce {
+                for cand in bruteforce_single_byte_xor(&bytes, 5) {
+                    println!(
+                        "[XOR key=0x{:02X} score={}] {}",
+                        cand.key[0], cand.score, cand.preview
+                    );
+                }
+            }
+        }
+        Some(Commands::CrackSeed {
+            file,
+            bits,
+            order,
+            min_seed,
+            max_seed,
+            xor,
+            prefix_bytes,
+        }) => {
+            let (frames, _) = load_image_frames(&file)?;
+            let (r_mask, g_mask, b_mask, a_mask) = parse_bits_arg(&bits);
+            let cfg = LsbConfig {
+                r_mask,
+                g_mask,
+                b_mask,
+                a_mask,
+                channel_order: parse_channel_order(&order),
+                ..Default::default()
+            };
+            println!(
+                "Cracking CPython MT19937 seeds {min_seed}..={max_seed} (bits={bits}, xor={xor})..."
+            );
+            if let Some(hit) =
+                crack_mt19937_lsb_seed(&frames[0], &cfg, min_seed, max_seed, xor, prefix_bytes)
+            {
+                println!(
+                    "[CRACKED] seed={} xor_key=0x{:02X} -> {}",
+                    hit.seed, hit.xor_key, hit.preview
+                );
+            } else {
+                println!("No MT19937 seed matched in range {min_seed}..={max_seed}.");
+            }
+        }
+        Some(Commands::CrackPrngXor {
+            file,
+            prefix,
+            min_seed,
+            max_seed,
+            out,
+        }) => {
+            let cipher = std::fs::read(&file)?;
+            let pref_bytes = prefix.as_bytes();
+            let hit = crack_mt19937_xor_stream(
+                &cipher,
+                &[pref_bytes, b"flag{", b"CTF{", b"\x89PNG", b"PK\x03\x04"],
+                min_seed,
+                max_seed,
+            )
+            .ok_or("No matching CPython PRNG XOR keystream seed found")?;
+            println!("[CRACKED PRNG XOR] seed={} -> {}", hit.seed, hit.preview);
+            if let Some(p) = out {
+                std::fs::write(&p, &hit.bytes)?;
+                println!("Saved {} decrypted bytes to {}", hit.bytes.len(), p.display());
+            }
+        }
+        Some(Commands::Pvd {
+            file,
+            channel,
+            max_bytes,
+            out,
+        }) => {
+            let (frames, _) = load_image_frames(&file)?;
+            let bytes = extract_pvd_bytes(&frames[0], channel, max_bytes);
+            if let Some(p) = out {
+                std::fs::write(&p, &bytes)?;
+                println!("Saved {} PVD bytes to {}", bytes.len(), p.display());
+            }
+            for run in extract_printable_runs(&bytes, 4).into_iter().take(20) {
+                println!("{run}");
+            }
+            for hit in scan_magic_signatures(&bytes).into_iter().take(10) {
+                println!("[PVD CARVE {}] {}: {}", hit.kind, hit.details, hit.preview);
+            }
+        }
+        Some(Commands::Entropy { file, window }) => {
+            let raw = std::fs::read(&file)?;
+            let regions = scan_binary_entropy(&raw, window);
+            println!(
+                "Scanned {} bytes (window={}): {} high-entropy (>=7.20 b/B) regions",
+                raw.len(),
+                window,
+                regions.len()
+            );
+            for r in regions.into_iter().take(25) {
+                println!("  @0x{:06X} ({} B): entropy={:.3} bits/byte", r.offset, r.length, r.entropy);
+            }
+        }
+        Some(Commands::TextStego { file }) => {
+            let raw = std::fs::read(&file)?;
+            let hits = detect_text_stego(&raw);
+            if hits.is_empty() {
+                println!("No zero-width Unicode or SNOW whitespace payloads found.");
+            } else {
+                for h in hits {
+                    println!("[{}] ({}): {}", h.kind, h.mapping, h.decoded);
+                }
+            }
+        }
+        Some(Commands::Carve { file }) => {
+            let data = std::fs::read(&file)?;
+            println!("Scanning {} bytes in {}...", data.len(), file.display());
+            let hits = scan_magic_signatures(&data);
+            for h in &hits {
+                println!("[MAGIC {}] {} | {}", h.kind, h.details, h.preview);
+            }
+            if let Some(decoded_bits) = decode_bitstring_ascii(&data) {
+                println!(
+                    "Bitstring ASCII decoded ({} B): {}",
+                    decoded_bits.len(),
+                    crypto_carve::ascii_preview(&decoded_bits[..decoded_bits.len().min(120)])
+                );
+            }
+            for ts in detect_text_stego(&data) {
+                println!("[TEXT STEGO {}] ({}): {}", ts.kind, ts.mapping, ts.decoded);
+            }
+            println!("Top single-byte XOR candidates:");
+            for c in bruteforce_single_byte_xor(&data, 5) {
+                println!("  key=0x{:02X} score={} | {}", c.key[0], c.score, c.preview);
+            }
+        }
+        Some(Commands::Combine {
+            img_a,
+            img_b,
+            op,
+            out,
+        }) => {
+            let (fa, _) = load_image_frames(&img_a)?;
+            let (fb, _) = load_image_frames(&img_b)?;
+            let cop = CombineOp::from_name(&op)
+                .ok_or_else(|| format!("Unknown combine op '{op}'. Use xor|absdiff|add|sub|and|or|amp"))?;
+            let res = combine_images(&fa[0], &fb[0], cop);
+            res.save(&out)?;
+            println!("Saved combined image ({}) to {}", cop.label(), out.display());
+        }
+        Some(Commands::FramesCombine { gif, op, out }) => {
+            let (frames, _) = load_image_frames(&gif)?;
+            let mop = match op.to_ascii_lowercase().as_str() {
+                "xor" => MultiFrameOp::XorAll,
+                "or" => MultiFrameOp::OrAll,
+                "and" => MultiFrameOp::AndAll,
+                "diff" => MultiFrameOp::MaxDiff,
+                _ => return Err(format!("Unknown frames op '{op}'. Use xor|or|and|diff").into()),
+            };
+            let img = combine_all_frames(&frames, mop).ok_or("No frames loaded")?;
+            img.save(&out)?;
+            println!(
+                "Combined {} frames using '{}' -> {}",
+                frames.len(),
+                mop.label(),
+                out.display()
+            );
+        }
+        Some(Commands::Spectrogram {
+            wav,
+            fft,
+            mode,
+            log,
+            min_db,
+            out,
+        }) => {
+            let view_mode = match mode.to_ascii_lowercase().as_str() {
+                "mono" => AudioViewMode::Mono,
+                "left" => AudioViewMode::Left,
+                "right" => AudioViewMode::Right,
+                "diff" | "lr" => AudioViewMode::LeftMinusRight,
+                "phase" => AudioViewMode::PhaseSpectrum,
+                "phasediff" => AudioViewMode::PhaseDiff,
+                _ => {
+                    return Err(
+                        format!("Unknown mode '{mode}'. Use mono|left|right|diff|phase|phasediff")
+                            .into(),
+                    );
+                }
+            };
+            let spec = generate_wav_spectrogram_with_opts(
+                &wav,
+                SpectrogramOptions {
+                    fft_size: fft,
+                    mode: view_mode,
+                    log_freq: log,
+                    min_db,
+                },
+            )?;
+            spec.save(&out)?;
+            println!(
+                "Saved {}x{} spectrogram ({}) to {}",
+                spec.width(),
+                spec.height(),
+                view_mode.label(),
+                out.display()
+            );
+        }
+        Some(Commands::AudioAudit {
+            wav,
+            lsb_bits,
+            max_bytes,
+            out_lsb,
+        }) => {
+            let loaded = load_wav_data(&wav)?;
+            println!(
+                "WAV: {} Hz | {} ch | {} bits/sample | {} mono samples",
+                loaded.sample_rate,
+                loaded.channels,
+                loaded.bits_per_sample,
+                loaded.mono.len()
+            );
+            let lr_rms = (loaded.diff_lr.iter().map(|v| v * v).sum::<f32>()
+                / loaded.diff_lr.len().max(1) as f32)
+                .sqrt();
+            println!("Stereo L-R differential RMS: {lr_rms:.5}");
+
+            let dtmf_mono = decode_wav_dtmf(&loaded.mono, loaded.sample_rate);
+            let dtmf_diff = if loaded.channels > 1 && lr_rms > 1e-4 {
+                decode_wav_dtmf(&loaded.diff_lr, loaded.sample_rate)
+            } else {
+                String::new()
+            };
+            println!(
+                "DTMF Digits (Mono): {}",
+                if dtmf_mono.is_empty() { "(none detected)" } else { &dtmf_mono }
+            );
+            if !dtmf_diff.is_empty() {
+                println!("DTMF Digits (L-R Diff): {dtmf_diff}");
+            }
+
+            let (morse_raw, morse_text) = decode_wav_morse(&loaded.mono, loaded.sample_rate);
+            if !morse_raw.is_empty() {
+                println!("Morse Raw (Mono):  {morse_raw}");
+                println!("Morse Text (Mono): {morse_text}");
+            } else if loaded.channels > 1 && lr_rms > 1e-4 {
+                let (dr, dt) = decode_wav_morse(&loaded.diff_lr, loaded.sample_rate);
+                if !dr.is_empty() {
+                    println!("Morse Raw (L-R Diff):  {dr}");
+                    println!("Morse Text (L-R Diff): {dt}");
+                } else {
+                    println!("Morse Code: (none detected)");
+                }
+            } else {
+                println!("Morse Code: (none detected)");
+            }
+
+            if !loaded.raw_int_samples.is_empty() {
+                let lsb = extract_wav_lsb(
+                    &loaded.raw_int_samples,
+                    lsb_bits,
+                    true,
+                    None,
+                    max_bytes,
+                );
+                if let Some(p) = out_lsb {
+                    std::fs::write(&p, &lsb)?;
+                    println!("Saved {} WAV LSB bytes to {}", lsb.len(), p.display());
+                }
+                for r in extract_printable_runs(&lsb, 6).into_iter().take(10) {
+                    println!("[WAV LSB ASCII] {r}");
+                }
+                for h in scan_magic_signatures(&lsb).into_iter().take(5) {
+                    println!("[WAV LSB MAGIC {}] {} | {}", h.kind, h.details, h.preview);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

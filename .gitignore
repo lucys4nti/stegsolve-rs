@@ -1,0 +1,10 @@
+/target/
+planes_out/
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.wav
+*.bin
+!docs/**/*.png
