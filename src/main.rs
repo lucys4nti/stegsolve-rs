@@ -1,8 +1,10 @@
 mod audio;
+mod audio_digital;
 mod crypto_carve;
 mod ctf_image;
 mod engine;
 mod gui;
+mod jpeg_dct;
 mod jpeg_forensics;
 mod png_forensics;
 mod ultimate_stego;
@@ -11,15 +13,18 @@ use audio::{
     AudioViewMode, SpectrogramOptions, decode_wav_dtmf, decode_wav_morse, extract_wav_lsb,
     generate_wav_spectrogram_with_opts, load_wav_data,
 };
+use audio_digital::{SstvMode, decode_wav_fsk, decode_wav_sstv};
 use clap::{Parser, Subcommand};
 use crypto_carve::{
-    bruteforce_single_byte_xor, decode_bitstring_ascii, scan_magic_signatures,
+    bruteforce_single_byte_xor, crack_repeating_xor, decode_bitstring_ascii,
+    scan_magic_signatures,
 };
 use ctf_image::{MultiFrameOp, PixelTraversal, PyMt19937, combine_all_frames};
 use engine::{
     CombineOp, LsbConfig, PlaneMode, auto_scan_lsb, combine_images, extract_lsb_bytes,
     extract_printable_runs, load_image_frames, render_plane,
 };
+use jpeg_dct::{decode_and_audit_jpeg_dct, extract_dct_coord_lsb, extract_jsteg_ac_lsb};
 use jpeg_forensics::analyze_jpeg;
 use png_forensics::{
     analyze_png, audit_gif_delays, bruteforce_ihdr_dimensions, recover_indexed_png_views,
@@ -201,7 +206,7 @@ enum Commands {
         #[arg(long, default_value = "spectrogram.png")]
         out: PathBuf,
     },
-    /// Analyze WAV audio for hidden DTMF tones, Morse code, L-R diff energy, and PCM LSB payloads
+    /// Analyze WAV audio for hidden DTMF tones, Morse code, FSK packets, L-R diff energy, and PCM LSB payloads
     AudioAudit {
         wav: PathBuf,
         #[arg(long, default_value_t = 1)]
@@ -210,6 +215,56 @@ enum Commands {
         max_bytes: usize,
         #[arg(long)]
         out_lsb: Option<PathBuf>,
+    },
+    /// Crack unknown-length multi-byte repeating XOR ciphers (Kasiski / Index-of-Coincidence xortool solver)
+    CrackXor {
+        file: PathBuf,
+        #[arg(long, default_value_t = 40)]
+        max_key: usize,
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Decode raw Baseline JPEG Huffman/DCT coefficients, run JSteg/F5 stats, or extract JSteg / (u,v) DCT LSB payloads
+    JpegDct {
+        file: PathBuf,
+        /// Dump decoded JSteg AC coefficient LSBs
+        #[arg(long)]
+        jsteg: bool,
+        /// Extract LSB from fixed (row,col) DCT block coordinate, e.g. '7,7'
+        #[arg(long)]
+        coord: Option<String>,
+        /// JPEG component index for --coord extraction (0=Y, 1=Cb, 2=Cr)
+        #[arg(long, default_value_t = 0)]
+        comp: usize,
+        #[arg(long, default_value_t = 16384)]
+        max_bytes: usize,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Decode SSTV audio transmissions (Robot36, Martin M1, Scottie S1) into a PNG image
+    Sstv {
+        wav: PathBuf,
+        /// SSTV mode: auto | martin1 | scottie1 | robot36
+        #[arg(long, default_value = "auto")]
+        mode: String,
+        #[arg(long, default_value = "sstv_decoded.png")]
+        out: PathBuf,
+    },
+    /// Demodulate FSK / AFSK binary packets from WAV audio
+    Fsk {
+        wav: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Parallel wordlist brute-force wrapper for external `steghide` (requires `steghide` on PATH)
+    CrackSteghide {
+        file: PathBuf,
+        #[arg(long)]
+        wordlist: PathBuf,
+        #[arg(long, default_value = "steghide_extracted.bin")]
+        out: PathBuf,
     },
 }
 
@@ -400,6 +455,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 for ts in &jpg.text_stego_hits {
                     println!("  [JPEG TextStego {} ({})]: {}", ts.kind, ts.mapping, ts.decoded);
+                }
+                if let Ok(raw_jpg) = std::fs::read(&file) {
+                    if let Ok((dump, stats)) = decode_and_audit_jpeg_dct(&raw_jpg) {
+                        println!(
+                            "JPEG Raw DCT Coefficients: {}x{} | {} 8x8 blocks | {} non-zero AC | |1|={} |2|={} | JSteg PoV={:.3} | F5 ratio={:.3}",
+                            dump.width,
+                            dump.height,
+                            stats.total_blocks,
+                            stats.nonzero_ac_count,
+                            stats.abs1_count,
+                            stats.abs2_count,
+                            stats.jsteg_pov_ratio,
+                            stats.f5_shrinkage_ratio
+                        );
+                        println!("  AC Hist [-4..+4]: {:?}", stats.ac_hist_neg4_pos4);
+                        println!("  DCT Verdict: {}", stats.verdict);
+                        for ah in &stats.auto_hits {
+                            println!("  [JPEG DCT Hit] {ah}");
+                        }
+                    }
                 }
             }
 
@@ -684,6 +759,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for c in bruteforce_single_byte_xor(&data, 5) {
                 println!("  key=0x{:02X} score={} | {}", c.key[0], c.score, c.preview);
             }
+            if data.len() >= 24 {
+                let multi = crack_repeating_xor(&data, 40, 3);
+                if !multi.is_empty() {
+                    println!("Top multi-byte repeating XOR candidates (IoC):");
+                    for c in multi {
+                        let key_hex: String = c.key.iter().map(|b| format!("{b:02X}")).collect();
+                        let key_txt: String = c
+                            .key
+                            .iter()
+                            .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
+                            .collect();
+                        println!(
+                            "  len={} key=hex:{} ('{}') score={} | {}",
+                            c.key.len(),
+                            key_hex,
+                            key_txt,
+                            c.score,
+                            c.preview
+                        );
+                    }
+                }
+            }
         }
         Some(Commands::Combine {
             img_a,
@@ -824,6 +921,202 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 for h in scan_magic_signatures(&lsb).into_iter().take(5) {
                     println!("[WAV LSB MAGIC {}] {} | {}", h.kind, h.details, h.preview);
                 }
+            }
+            if let Some(fsk) = decode_wav_fsk(&loaded.mono, loaded.sample_rate) {
+                println!(
+                    "FSK Signal Detected: {:.0}/{:.0} Hz | bit={:.2} ms ({:.1} baud)",
+                    fsk.freq_pair.0, fsk.freq_pair.1, fsk.bit_duration_ms, fsk.baud_rate
+                );
+                for cand in fsk.candidates {
+                    println!("  [FSK] {cand}");
+                }
+            }
+        }
+        Some(Commands::CrackXor {
+            file,
+            max_key,
+            top,
+            out,
+        }) => {
+            let data = std::fs::read(&file)?;
+            let cands = crack_repeating_xor(&data, max_key, top);
+            if cands.is_empty() {
+                println!("No repeating XOR key recovered (input {} bytes).", data.len());
+            } else {
+                for (idx, c) in cands.iter().enumerate() {
+                    let key_hex: String = c.key.iter().map(|b| format!("{b:02X}")).collect();
+                    let key_txt: String = c
+                        .key
+                        .iter()
+                        .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
+                        .collect();
+                    println!(
+                        "[#{idx}] len={} key=hex:{} ('{}') score={} | {}",
+                        c.key.len(),
+                        key_hex,
+                        key_txt,
+                        c.score,
+                        c.preview
+                    );
+                }
+                if let Some(p) = out {
+                    std::fs::write(&p, &cands[0].decoded)?;
+                    println!(
+                        "Saved top decoded payload ({} bytes) to {}",
+                        cands[0].decoded.len(),
+                        p.display()
+                    );
+                }
+            }
+        }
+        Some(Commands::JpegDct {
+            file,
+            jsteg,
+            coord,
+            comp,
+            max_bytes,
+            out,
+        }) => {
+            let raw = std::fs::read(&file)?;
+            let (dump, stats) = decode_and_audit_jpeg_dct(&raw)?;
+            println!(
+                "JPEG Raw DCT: {}x{} | {} blocks | {} non-zero AC | |1|={} |2|={} | JSteg PoV={:.3} | F5 ratio={:.3}",
+                dump.width,
+                dump.height,
+                stats.total_blocks,
+                stats.nonzero_ac_count,
+                stats.abs1_count,
+                stats.abs2_count,
+                stats.jsteg_pov_ratio,
+                stats.f5_shrinkage_ratio
+            );
+            println!("AC Hist [-4..+4]: {:?}", stats.ac_hist_neg4_pos4);
+            println!("Verdict: {}", stats.verdict);
+            for ah in &stats.auto_hits {
+                println!("[DCT Hit] {ah}");
+            }
+
+            let mut extracted: Option<Vec<u8>> = None;
+            if jsteg {
+                let bytes = extract_jsteg_ac_lsb(&dump, true, true, max_bytes);
+                println!("JSteg AC LSB extracted ({} B):", bytes.len());
+                for r in extract_printable_runs(&bytes, 4).into_iter().take(12) {
+                    println!("  {r}");
+                }
+                for h in scan_magic_signatures(&bytes).into_iter().take(5) {
+                    println!("  [JSTEG MAGIC {}] {} | {}", h.kind, h.details, h.preview);
+                }
+                extracted = Some(bytes);
+            } else if let Some(ref coord_str) = coord {
+                let parts: Vec<usize> = coord_str
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<usize>().ok())
+                    .collect();
+                if parts.len() != 2 || parts[0] >= 8 || parts[1] >= 8 {
+                    return Err("Use --coord row,col with indices 0..7 (e.g. --coord 7,7)".into());
+                }
+                let bytes =
+                    extract_dct_coord_lsb(&dump, comp, parts[0], parts[1], true, max_bytes);
+                println!(
+                    "DCT Coordinate ({},{}) comp={} extracted ({} B):",
+                    parts[0],
+                    parts[1],
+                    comp,
+                    bytes.len()
+                );
+                for r in extract_printable_runs(&bytes, 4).into_iter().take(12) {
+                    println!("  {r}");
+                }
+                extracted = Some(bytes);
+            }
+            if let (Some(p), Some(bytes)) = (out, extracted) {
+                std::fs::write(&p, &bytes)?;
+                println!("Saved {} bytes to {}", bytes.len(), p.display());
+            }
+        }
+        Some(Commands::Sstv { wav, mode, out }) => {
+            let loaded = load_wav_data(&wav)?;
+            let req = SstvMode::from_name(&mode)
+                .ok_or_else(|| format!("Unknown SSTV mode '{mode}'. Use auto|martin1|scottie1|robot36"))?;
+            let (img, used) = decode_wav_sstv(&loaded.mono, loaded.sample_rate, req)?;
+            img.save(&out)?;
+            println!(
+                "Decoded SSTV ({}, {}x{}) -> {}",
+                used.label(),
+                img.width(),
+                img.height(),
+                out.display()
+            );
+        }
+        Some(Commands::Fsk { wav, out }) => {
+            let loaded = load_wav_data(&wav)?;
+            let fsk = decode_wav_fsk(&loaded.mono, loaded.sample_rate)
+                .ok_or("No clear binary FSK carrier pair detected in WAV")?;
+            println!(
+                "FSK Signal: {:.0}/{:.0} Hz | bit={:.2} ms ({:.1} baud)",
+                fsk.freq_pair.0, fsk.freq_pair.1, fsk.bit_duration_ms, fsk.baud_rate
+            );
+            for (i, c) in fsk.candidates.iter().enumerate() {
+                println!("[#{i}] {c}");
+            }
+            if let (Some(p), Some(first)) = (out, fsk.candidates.first()) {
+                std::fs::write(&p, first.as_bytes())?;
+                println!("Saved top FSK candidate text to {}", p.display());
+            }
+        }
+        Some(Commands::CrackSteghide {
+            file,
+            wordlist,
+            out,
+        }) => {
+            let txt = std::fs::read_to_string(&wordlist)?;
+            let words: Vec<String> = txt
+                .lines()
+                .map(|l| l.trim_end_matches('\r').to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if std::process::Command::new("steghide")
+                .arg("--version")
+                .output()
+                .is_err()
+            {
+                return Err(
+                    "External `steghide` binary was not found on PATH. Install steghide to crack passphrase-protected steghide files."
+                        .into(),
+                );
+            }
+            let pid = std::process::id();
+            let seq = std::sync::atomic::AtomicUsize::new(0);
+            let hit = words.par_iter().find_map_any(|pass| {
+                let idx = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp_out = std::env::temp_dir().join(format!("stegsolve_sh_{pid}_{idx}.bin"));
+                let output = std::process::Command::new("steghide")
+                    .args(["extract", "-sf"])
+                    .arg(&file)
+                    .args(["-p", pass, "-xf"])
+                    .arg(&tmp_out)
+                    .arg("-f")
+                    .output()
+                    .ok()?;
+                if output.status.success() {
+                    if let Ok(bytes) = std::fs::read(&tmp_out) {
+                        let _ = std::fs::remove_file(&tmp_out);
+                        return Some((pass.clone(), bytes));
+                    }
+                }
+                let _ = std::fs::remove_file(&tmp_out);
+                None
+            });
+            match hit {
+                Some((pass, bytes)) => {
+                    std::fs::write(&out, &bytes)?;
+                    println!(
+                        "[CRACKED STEGHIDE] passphrase='{pass}' -> {} bytes saved to {}",
+                        bytes.len(),
+                        out.display()
+                    );
+                }
+                None => println!("Checked {} passphrases; none unlocked steghide.", words.len()),
             }
         }
     }

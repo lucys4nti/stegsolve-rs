@@ -2,15 +2,17 @@ use crate::audio::{
     AudioViewMode, SpectrogramOptions, WavLoaded, decode_wav_dtmf, decode_wav_morse,
     extract_wav_lsb, load_wav_data, render_spectrogram_from_loaded,
 };
+use crate::audio_digital::{FskResult, SstvMode, decode_wav_fsk, decode_wav_sstv};
 use crate::crypto_carve::{
-    CarvedHit, XorCandidate, ascii_preview, bruteforce_single_byte_xor, format_hex_dump,
-    scan_magic_signatures, try_zlib_decompress, xor_with_key,
+    CarvedHit, XorCandidate, ascii_preview, bruteforce_single_byte_xor, crack_repeating_xor,
+    format_hex_dump, scan_magic_signatures, try_zlib_decompress, xor_with_key,
 };
 use crate::ctf_image::{MultiFrameOp, PixelTraversal, PyMt19937, combine_all_frames};
 use crate::engine::{
     CombineOp, FileAudit, LsbConfig, PlaneMode, auto_scan_lsb, combine_images, extract_lsb_bytes,
     extract_printable_runs, load_image_frames, load_image_frames_from_bytes, render_plane,
 };
+use crate::jpeg_dct::{JpegDctStats, decode_and_audit_jpeg_dct, extract_jsteg_ac_lsb};
 use crate::png_forensics::{
     PngForensicsReport, analyze_png, bruteforce_ihdr_dimensions, recover_indexed_png_views,
     reorder_shuffled_idat_png, repair_png_ihdr,
@@ -75,8 +77,13 @@ pub struct StegSolveApp {
     carver_bytes: Vec<u8>,
     carver_hits: Vec<CarvedHit>,
     xor_top: Vec<XorCandidate>,
+    multi_xor_top: Vec<XorCandidate>,
     custom_xor_key: String,
     carver_hex: String,
+
+    // Raw JPEG DCT / JSteg state
+    jpeg_dct_stats: Option<JpegDctStats>,
+    jpeg_jsteg_bytes: Option<Vec<u8>>,
 
     // Combiner & Multi-frame state
     second_path: Option<PathBuf>,
@@ -91,6 +98,8 @@ pub struct StegSolveApp {
     wav_dtmf: String,
     wav_morse_raw: String,
     wav_morse_text: String,
+    wav_fsk: Option<FskResult>,
+    sstv_mode: SstvMode,
     wav_lsb_bits: usize,
     wav_lsb_runs: Vec<String>,
 
@@ -129,8 +138,11 @@ impl StegSolveApp {
             carver_bytes: Vec::new(),
             carver_hits: Vec::new(),
             xor_top: Vec::new(),
+            multi_xor_top: Vec::new(),
             custom_xor_key: String::new(),
             carver_hex: String::new(),
+            jpeg_dct_stats: None,
+            jpeg_jsteg_bytes: None,
             second_path: None,
             second_img: None,
             combine_op: CombineOp::Xor,
@@ -141,6 +153,8 @@ impl StegSolveApp {
             wav_dtmf: String::new(),
             wav_morse_raw: String::new(),
             wav_morse_text: String::new(),
+            wav_fsk: None,
+            sstv_mode: SstvMode::Auto,
             wav_lsb_bits: 1,
             wav_lsb_runs: Vec::new(),
             status_msg: "Ready".to_string(),
@@ -184,6 +198,15 @@ impl StegSolveApp {
                 self.image_path = Some(path.to_path_buf());
                 self.frames = frames;
                 self.frame_idx = 0;
+                self.jpeg_dct_stats = None;
+                self.jpeg_jsteg_bytes = None;
+                if audit.jpeg_report.is_some() {
+                    if let Ok((dump, stats)) = decode_and_audit_jpeg_dct(&audit.raw_bytes) {
+                        let jsteg = extract_jsteg_ac_lsb(&dump, true, true, 16384);
+                        self.jpeg_dct_stats = Some(stats);
+                        self.jpeg_jsteg_bytes = Some(jsteg);
+                    }
+                }
                 self.send_to_carver("Raw File Bytes", audit.raw_bytes.clone());
                 self.audit = Some(audit);
                 self.mode_idx = 0;
@@ -246,6 +269,7 @@ impl StegSolveApp {
                 }
                 self.wav_morse_raw = m_raw;
                 self.wav_morse_text = m_txt;
+                self.wav_fsk = decode_wav_fsk(&wav.mono, wav.sample_rate);
                 if !wav.raw_int_samples.is_empty() {
                     let lsb = extract_wav_lsb(
                         &wav.raw_int_samples,
@@ -295,6 +319,7 @@ impl StegSolveApp {
         self.carver_source_label = format!("{label} ({} B)", bytes.len());
         self.carver_hits = scan_magic_signatures(&bytes);
         self.xor_top = bruteforce_single_byte_xor(&bytes, 5);
+        self.multi_xor_top.clear();
         self.carver_hex = format_hex_dump(&bytes, 1024);
         self.carver_bytes = bytes;
     }
@@ -874,6 +899,31 @@ impl eframe::App for StegSolveApp {
                                 ui.monospace(format!("@0x{:X} {} ({} B) {}", m.offset, m.name, m.length, m.note));
                             }
                         });
+                        if let Some(ref dct) = self.jpeg_dct_stats {
+                            ui.separator();
+                            ui.strong("Raw Huffman / DCT Coefficients:");
+                            ui.label(format!(
+                                "{} blocks | {} non-zero AC | |1|={} |2|={} | JSteg PoV={:.3} | F5 ratio={:.3}",
+                                dct.total_blocks,
+                                dct.nonzero_ac_count,
+                                dct.abs1_count,
+                                dct.abs2_count,
+                                dct.jsteg_pov_ratio,
+                                dct.f5_shrinkage_ratio
+                            ));
+                            ui.monospace(format!("AC [-4..+4]: {:?}", dct.ac_hist_neg4_pos4));
+                            ui.label(&dct.verdict);
+                            for ah in &dct.auto_hits {
+                                ui.colored_label(egui::Color32::from_rgb(34, 197, 94), ah);
+                            }
+                            if let Some(ref jb) = self.jpeg_jsteg_bytes {
+                                if !jb.is_empty() && ui.button("Send JSteg AC LSBs to Carver ->").clicked() {
+                                    let buf = jb.clone();
+                                    self.send_to_carver("JSteg AC LSB", buf);
+                                    self.tab = ActiveTab::Carver;
+                                }
+                            }
+                        }
                     } else {
                         ui.label("Open a PNG or JPEG file (even a corrupted one) to inspect chunks, markers & CRC32.");
                     }
@@ -1106,8 +1156,50 @@ impl eframe::App for StegSolveApp {
                         }
                     }
 
+                    if !self.multi_xor_top.is_empty() {
+                        ui.separator();
+                        ui.strong("Multi-Byte Repeating XOR (IoC / xortool):");
+                        let mut load_multi: Option<(Vec<u8>, Vec<u8>)> = None;
+                        for cand in &self.multi_xor_top {
+                            let ktxt: String = cand
+                                .key
+                                .iter()
+                                .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
+                                .collect();
+                            ui.horizontal(|ui| {
+                                ui.monospace(format!(
+                                    "len={} ('{}') score={}: {}",
+                                    cand.key.len(),
+                                    ktxt,
+                                    cand.score,
+                                    &cand.preview[..cand.preview.len().min(48)]
+                                ));
+                                if ui.small_button("Apply").clicked() {
+                                    load_multi = Some((cand.key.clone(), cand.decoded.clone()));
+                                }
+                            });
+                        }
+                        if let Some((k, dec)) = load_multi {
+                            let hex: String = k.iter().map(|b| format!("{b:02X}")).collect();
+                            self.send_to_carver(&format!("Repeating XOR hex:{hex}"), dec);
+                        }
+                    }
+
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
+                        if !self.carver_bytes.is_empty() && ui.button("Crack Multi-Byte XOR (xortool)").clicked() {
+                            let cands = crack_repeating_xor(&self.carver_bytes, 40, 5);
+                            self.status_msg = if let Some(first) = cands.first() {
+                                format!(
+                                    "IoC XOR found key len={} (score={})!",
+                                    first.key.len(),
+                                    first.score
+                                )
+                            } else {
+                                "No repeating multi-byte XOR key detected (need >=24 B)".to_string()
+                            };
+                            self.multi_xor_top = cands;
+                        }
                         if !self.carver_bytes.is_empty() && ui.button("Crack PRNG XOR Stream (0..200k)").clicked() {
                             if let Some(hit) = crack_mt19937_xor_stream(&self.carver_bytes, &[b"flag{", b"CTF{", b"\x89PNG", b"PK\x03\x04"], 0, 200_000) {
                                 let label = hit.seed_label.clone();
@@ -1261,6 +1353,53 @@ impl eframe::App for StegSolveApp {
                         if !self.wav_morse_raw.is_empty() {
                             ui.monospace(&self.wav_morse_raw);
                         }
+                        if let Some(ref fsk) = self.wav_fsk {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(34, 197, 94),
+                                format!(
+                                    "FSK: {:.0}/{:.0} Hz | {:.1} baud",
+                                    fsk.freq_pair.0, fsk.freq_pair.1, fsk.baud_rate
+                                ),
+                            );
+                            for c in fsk.candidates.iter().take(3) {
+                                ui.monospace(c);
+                            }
+                        }
+
+                        ui.separator();
+                        ui.strong("SSTV Image Decoder:");
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("sstv_mode_combo")
+                                .selected_text(self.sstv_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for m in [
+                                        SstvMode::Auto,
+                                        SstvMode::MartinM1,
+                                        SstvMode::ScottieS1,
+                                        SstvMode::Robot36,
+                                    ] {
+                                        ui.selectable_value(&mut self.sstv_mode, m, m.label());
+                                    }
+                                });
+                            if ui.button("Decode SSTV").clicked() {
+                                if let Some(ref wav) = self.wav_loaded {
+                                    match decode_wav_sstv(&wav.mono, wav.sample_rate, self.sstv_mode) {
+                                        Ok((img, used)) => {
+                                            let msg = format!(
+                                                "Decoded SSTV ({}, {}x{})",
+                                                used.label(),
+                                                img.width(),
+                                                img.height()
+                                            );
+                                            self.upload_texture(ctx, &img);
+                                            self.rendered_rgba = Some(img);
+                                            self.status_msg = msg;
+                                        }
+                                        Err(e) => self.status_msg = e,
+                                    }
+                                }
+                            }
+                        });
 
                         ui.separator();
                         ui.strong("WAV PCM LSB Extractor:");

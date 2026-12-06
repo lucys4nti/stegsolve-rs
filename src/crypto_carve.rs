@@ -176,7 +176,6 @@ pub fn score_plaintext(data: &[u8]) -> i32 {
     score
 }
 
-/// Brute-force all 256 single-byte XOR keys and return the top candidates.
 pub fn bruteforce_single_byte_xor(data: &[u8], top_n: usize) -> Vec<XorCandidate> {
     let sample = &data[..data.len().min(8192)];
     let mut results: Vec<XorCandidate> = (0u8..=255)
@@ -195,6 +194,108 @@ pub fn bruteforce_single_byte_xor(data: &[u8], top_n: usize) -> Vec<XorCandidate
     results.sort_by(|a, b| b.score.cmp(&a.score));
     results.truncate(top_n);
     results
+}
+
+#[inline]
+fn column_english_score(col_bytes: &[u8]) -> i32 {
+    let mut s = 0i32;
+    for &b in col_bytes {
+        if b == b' ' {
+            s += 9;
+        } else if b.is_ascii_lowercase() {
+            let bonus = match b {
+                b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 7,
+                _ => 5,
+            };
+            s += bonus;
+        } else if b.is_ascii_uppercase() || b.is_ascii_digit() {
+            s += 4;
+        } else if matches!(b, b'_' | b'-' | b'{' | b'}' | b'.' | b',' | b':' | b'\n') {
+            s += 3;
+        } else if b.is_ascii_graphic() {
+            s += 1;
+        } else {
+            s -= 14;
+        }
+    }
+    s
+}
+
+/// Automated multi-byte repeating XOR key cracker (`xortool`-style Index of Coincidence + per-column frequency solver).
+pub fn crack_repeating_xor(data: &[u8], max_key_len: usize, top_n: usize) -> Vec<XorCandidate> {
+    let sample = &data[..data.len().min(16384)];
+    if sample.len() < 8 {
+        return Vec::new();
+    }
+    let max_k = max_key_len.clamp(1, (sample.len() / 2).max(1));
+
+    // Step 1: Normalized match coincidence at lag `kl` (Kasiski / IoC period estimation)
+    let mut ioc_scores: Vec<(usize, f64)> = (1..=max_k)
+        .map(|kl| {
+            let mut matches = 0usize;
+            let pairs = sample.len() - kl;
+            for i in 0..pairs {
+                if sample[i] == sample[i + kl] {
+                    matches += 1;
+                }
+            }
+            let rate = matches as f64 / pairs.max(1) as f64;
+            // Slight penalty on very long keys so fundamental divisor length wins over 2*L, 3*L
+            let adj = rate - (kl as f64 * 0.0003);
+            (kl, adj)
+        })
+        .collect();
+    ioc_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut candidates = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+
+    for (kl, _) in ioc_scores.into_iter().take(8) {
+        let mut key = Vec::with_capacity(kl);
+        for offset in 0..kl {
+            let col: Vec<u8> = sample.iter().skip(offset).step_by(kl).copied().collect();
+            let mut best_k = 0u8;
+            let mut best_s = i32::MIN;
+            for k in 0u8..=255 {
+                let dec: Vec<u8> = col.iter().map(|&b| b ^ k).collect();
+                let sc = column_english_score(&dec);
+                if sc > best_s {
+                    best_s = sc;
+                    best_k = k;
+                }
+            }
+            key.push(best_k);
+        }
+        // Reduce repeating periodic keys (e.g. "ABAB" -> "AB")
+        if let Some(min_k) = reduce_periodic_key(&key) {
+            key = min_k;
+        }
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        let decoded = xor_with_key(data, &key);
+        let score = score_plaintext(&decoded);
+        let preview = ascii_preview(&decoded[..decoded.len().min(140)]);
+        candidates.push(XorCandidate {
+            key,
+            score,
+            preview,
+            decoded,
+        });
+    }
+
+    candidates.sort_by(|a, b| b.score.cmp(&a.score));
+    candidates.truncate(top_n);
+    candidates
+}
+
+fn reduce_periodic_key(key: &[u8]) -> Option<Vec<u8>> {
+    for p in 1..=(key.len() / 2) {
+        if key.len() % p == 0 && key.chunks(p).all(|c| c == &key[..p]) {
+            return Some(key[..p].to_vec());
+        }
+    }
+    None
 }
 
 /// Parse bitstring ('0'/'1' ASCII characters) or hex string into raw bytes if applicable.
@@ -276,5 +377,16 @@ mod tests {
         let hits = scan_magic_signatures(&buf);
         assert!(hits.iter().any(|h| h.kind == "PNG Image" && h.offset == 7));
         assert!(hits.iter().any(|h| h.kind == "CTF Flag" && h.preview.contains("flag{carved_flag_ok}")));
+    }
+
+    #[test]
+    fn repeating_xor_cracker_breaks_unknown_multibyte_key() {
+        let key = b"D3FC0N!";
+        let plain = b"Intelligence report for agent zero: the hidden objective is flag{xortool_ioc_cracked_multi_byte} and extraction is ready at sector nine.";
+        let cipher = xor_with_key(plain, key);
+        let cands = crack_repeating_xor(&cipher, 24, 5);
+        assert!(!cands.is_empty());
+        assert_eq!(cands[0].key, key);
+        assert!(cands[0].preview.contains("flag{xortool_ioc_cracked_multi_byte}"));
     }
 }

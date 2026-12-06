@@ -10,13 +10,13 @@ A fast, battle-tested **Rust** replacement for `Stegsolve.jar` — engineered fo
 | **Shuffled PNG `IDAT` Reordering** | `reorder-png` reconstructs valid zlib chunk ordering via streaming prefix pruning across shuffled `IDAT` chunks. |
 | **Corrupted PNG `IHDR` CRC Repair** | Multi-core **IHDR Width/Height CRC32 brute-force solver & repair** (`repair-png`) for clipped or tampered PNG headers. |
 | **Swapped `PLTE` Palette Recovery** | `recover-palette` defilters raw `color_type == 3` PNG scanlines (`None/Sub/Up/Avg/Paeth`) to expose underlying index grayscale & LSB masks defeated by camouflaged palettes. |
-| **Deep PNG & JPEG Forensics** | PNG CRC32 check per chunk, `zTXt`/`iTXt` inflation, `IDAT` zlib slack + XOR scan, scanline filter-byte stego; **JPEG marker parser (`COM`, `APP0..15`, `DQT` quantization table LSBs, `DHT`, post-`FF D9` carving)**. |
-| **Multi-Core CPython PRNG Crackers** | `crack-seed` breaks unknown CPython `random.seed(N)` MT19937 pixel-shuffled LSBs (+ differential 1-byte XOR); `crack-prng-xor` breaks `random.getrandbits(8)` XOR keystreams in parallel. |
+| **Deep PNG & JPEG Forensics** | PNG CRC32 check per chunk, `zTXt`/`iTXt` inflation, `IDAT` zlib slack + XOR scan, scanline filter-byte stego; **JPEG marker parser (`COM`, `APP0..15`, `DQT` quantization table LSBs, `DHT`, post-`FF D9` carving)**, **raw Baseline Sequential JPEG (`SOF0`) Huffman + ZigZag DCT coefficient decoder (`jpeg-dct`)** (JSteg AC LSBs, `(u,v)` coordinate DCT LSBs, JSteg PoV & F5 shrinkage stats), plus optional `crack-steghide` wrapper. |
+| **Multi-Core CPython PRNG & XOR Crackers** | `crack-seed` breaks unknown CPython `random.seed(N)` MT19937 pixel-shuffled LSBs (+ differential 1-byte XOR); `crack-prng-xor` breaks `random.getrandbits(8)` XOR keystreams; **`crack-xor`** performs `xortool`-style Kasiski / Index-of-Coincidence key-length discovery + English column scoring to crack unknown multi-byte repeating XOR keys. |
 | **Non-Linear Traversals & PVD** | **Hilbert Curve**, **Inward Spiral**, **Serpentine ZigZag**, **SplitMix64**, **CPython MT19937**, `RGB Parity`, and **Wu-Tsai Pixel Value Differencing (`pvd`)**. |
 | **Statistical Steganalysis** | **Pair-of-Values Chi-Square** + **HCF-COM LSB Matching (±1)** detector + **sliding-window Shannon Entropy (`entropy`)**. |
 | **Text & Whitespace Stego** | `text-stego` detects & decodes **Unicode Zero-Width (`\u{200B}/\u{200C}/\u{200D}/\u{FEFF}`)** and **SNOW trailing whitespace**. |
 | **Animated GIF & Dual Images** | Raw GIF frame delay timing binary decoder + **Multi-Frame Combiner** (`XOR`/`OR`/`AND`/diff) + Dual-image combiners. |
-| **Hard WAV Audio Stego** | Pure-Rust FFT Spectrogram (`Mono`, `Left`, `Right`, **`L - R` diff**, **Phase Spectrum**, **STFT Phase Diff**, log-freq), **WAV PCM LSB**, **Goertzel DTMF**, and **Morse** (across both Mono & `L - R`). |
+| **Hard WAV Audio Stego** | Pure-Rust FFT Spectrogram (`Mono`, `Left`, `Right`, **`L - R` diff**, **Phase Spectrum**, **STFT Phase Diff**, log-freq), **WAV PCM LSB**, **Goertzel DTMF**, **Morse** (Mono & `L - R`), **SSTV image decoder (`Robot36`, `Martin M1`, `Scottie S1` via `sstv`)**, and **FSK / AFSK binary packet demodulator (`fsk`)**. |
 
 ---
 
@@ -52,8 +52,14 @@ stegsolve-rs pvd image.png --channel 0 --out pvd.bin
 stegsolve-rs text-stego document.txt
 stegsolve-rs entropy image.png --window 256
 
-# 5. Multi-frame GIF reassembly & WAV audio stego
+# 5. Multi-frame GIF reassembly, JPEG raw DCT/JSteg, repeating XOR & WAV SSTV/FSK audio
 stegsolve-rs frames-combine split_qr.gif --op or --out qr.png
+stegsolve-rs jpeg-dct challenge.jpg --jsteg --out jsteg.bin
+stegsolve-rs jpeg-dct challenge.jpg --coord 7,7 --comp 0 --out corner_dct.bin
+stegsolve-rs crack-steghide challenge.jpg --wordlist rockyou.txt --out steghide.bin
+stegsolve-rs crack-xor encrypted.bin --max-key 40 --out decrypted.bin
+stegsolve-rs sstv radio.wav --mode auto --out sstv_decoded.png
+stegsolve-rs fsk packet.wav --out fsk_decoded.txt
 stegsolve-rs audio-audit challenge.wav --lsb-bits 1 --out-lsb wav_lsb.bin
 stegsolve-rs spectrogram challenge.wav --mode diff --log --fft 1024 --out spec.png
 ```
