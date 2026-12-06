@@ -6,7 +6,7 @@ use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
 pub struct SeedCrackHit {
-    pub seed: u64,
+    pub seed_label: String,
     pub xor_key: u8,
     pub preview: String,
     pub bytes: Vec<u8>,
@@ -60,9 +60,97 @@ fn find_diff_xor_flag_key(buf: &[u8]) -> Option<(usize, u8)> {
     None
 }
 
-/// Multi-core CPython `random.seed(seed); random.shuffle(coords)` LSB seed cracker.
-/// Searches `[min_seed..=max_seed]` for pixels carrying plaintext or 1-byte XORed CTF flags (`flag{`, `CTF{`, etc.)
-/// or magic headers (`\x89PNG`, `PK\x03\x04`).
+/// Extract LSB bytes using an arbitrary seeded `PyMt19937` pixel permutation.
+pub fn extract_lsb_with_rng(
+    img: &RgbaImage,
+    cfg: &LsbConfig,
+    rng: &mut PyMt19937,
+    max_bytes: usize,
+) -> Vec<u8> {
+    let (w, h) = img.dimensions();
+    let total = (w as usize).saturating_mul(h as usize);
+    if total == 0 {
+        return Vec::new();
+    }
+    let raw = img.as_raw();
+    let masks = [cfg.r_mask, cfg.g_mask, cfg.b_mask, cfg.a_mask];
+    let bits_per_pixel: usize = masks.iter().map(|m| m.count_ones() as usize).sum();
+    if bits_per_pixel == 0 {
+        return Vec::new();
+    }
+    let needed_pixels = ((max_bytes * 8) / bits_per_pixel) + 2;
+    let take_pixels = needed_pixels.min(total);
+    let perm = rng.python_shuffle_indices(total);
+
+    let mut out = Vec::with_capacity(max_bytes);
+    let mut cur_byte = 0u8;
+    let mut bit_idx = 0u8;
+
+    'px: for &px_idx in perm.iter().take(take_pixels) {
+        let base = px_idx * 4;
+        for &ch in &cfg.channel_order {
+            let mask = masks[ch];
+            if mask == 0 {
+                continue;
+            }
+            let val = raw[base + ch];
+            for b in 0..8 {
+                let bit_pos = if cfg.msb_first_bits { 7 - b } else { b };
+                if ((mask >> bit_pos) & 1) == 1 {
+                    let bit = (val >> bit_pos) & 1;
+                    if cfg.msb_first_bytes {
+                        cur_byte = (cur_byte << 1) | bit;
+                    } else {
+                        cur_byte |= bit << bit_idx;
+                    }
+                    bit_idx += 1;
+                    if bit_idx == 8 {
+                        out.push(cur_byte);
+                        cur_byte = 0;
+                        bit_idx = 0;
+                        if out.len() >= max_bytes {
+                            break 'px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn check_lsb_seed_rng(
+    img: &RgbaImage,
+    cfg: &LsbConfig,
+    rng: &mut PyMt19937,
+    allow_single_byte_xor: bool,
+    check_bytes: usize,
+) -> Option<(u8, String, Vec<u8>)> {
+    let out = extract_lsb_with_rng(img, cfg, rng, check_bytes);
+    let (start_idx, xk) = find_diff_xor_flag_key(&out)?;
+    if xk != 0 && !allow_single_byte_xor {
+        return None;
+    }
+    let decoded = if xk == 0 { out } else { xor_with_key(&out, &[xk]) };
+    let tail = &decoded[start_idx..];
+    let has_closed_printable_flag = tail.iter().position(|&b| b == b'}').is_some_and(|end| {
+        end >= 7
+            && tail[..=end]
+                .iter()
+                .all(|&b| (0x20..=0x7E).contains(&b))
+    });
+    if has_closed_printable_flag {
+        Some((
+            xk,
+            ascii_preview(&decoded[..decoded.len().min(120)]),
+            decoded,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Multi-core CPython `random.seed(seed); random.shuffle(coords)` LSB integer-range seed cracker.
 pub fn crack_mt19937_lsb_seed(
     img: &RgbaImage,
     cfg: &LsbConfig,
@@ -72,82 +160,88 @@ pub fn crack_mt19937_lsb_seed(
     prefix_bytes: usize,
 ) -> Option<SeedCrackHit> {
     let (w, h) = img.dimensions();
-    let total = (w as usize).saturating_mul(h as usize);
-    if total == 0 || min_seed > max_seed {
-        return None;
-    }
-    let raw = img.as_raw();
-    let masks = [cfg.r_mask, cfg.g_mask, cfg.b_mask, cfg.a_mask];
-    let bits_per_pixel: usize = masks.iter().map(|m| m.count_ones() as usize).sum();
-    if bits_per_pixel == 0 {
+    if w == 0 || h == 0 || min_seed > max_seed {
         return None;
     }
     let check_bytes = prefix_bytes.clamp(32, 512);
-    let needed_pixels = ((check_bytes * 8) / bits_per_pixel) + 2;
-    let take_pixels = needed_pixels.min(total);
 
     (min_seed..=max_seed).into_par_iter().find_map_first(|seed| {
         let mut rng = PyMt19937::seed_u64(seed);
-        let perm = rng.python_shuffle_indices(total);
-
-        let mut out = Vec::with_capacity(check_bytes);
-        let mut cur_byte = 0u8;
-        let mut bit_idx = 0u8;
-
-        'px: for &px_idx in perm.iter().take(take_pixels) {
-            let base = px_idx * 4;
-            for &ch in &cfg.channel_order {
-                let mask = masks[ch];
-                if mask == 0 {
-                    continue;
-                }
-                let val = raw[base + ch];
-                for b in 0..8 {
-                    let bit_pos = if cfg.msb_first_bits { 7 - b } else { b };
-                    if ((mask >> bit_pos) & 1) == 1 {
-                        let bit = (val >> bit_pos) & 1;
-                        if cfg.msb_first_bytes {
-                            cur_byte = (cur_byte << 1) | bit;
-                        } else {
-                            cur_byte |= bit << bit_idx;
-                        }
-                        bit_idx += 1;
-                        if bit_idx == 8 {
-                            out.push(cur_byte);
-                            cur_byte = 0;
-                            bit_idx = 0;
-                            if out.len() >= check_bytes {
-                                break 'px;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some((start_idx, xk)) = find_diff_xor_flag_key(&out) {
-            if xk == 0 || allow_single_byte_xor {
-                let decoded = if xk == 0 { out.clone() } else { xor_with_key(&out, &[xk]) };
-                // Require an actual closed printable CTF flag (`prefix<printable>=3..'}'`) to eliminate 4-byte PRNG collisions
-                let tail = &decoded[start_idx..];
-                let has_closed_printable_flag = tail.iter().position(|&b| b == b'}').is_some_and(|end| {
-                    end >= 7
-                        && tail[..=end]
-                            .iter()
-                            .all(|&b| (0x20..=0x7E).contains(&b))
-                });
-                if has_closed_printable_flag {
-                    return Some(SeedCrackHit {
-                        seed,
-                        xor_key: xk,
-                        preview: ascii_preview(&decoded[..decoded.len().min(120)]),
-                        bytes: decoded,
-                    });
-                }
-            }
-        }
-        None
+        let (xk, preview, bytes) =
+            check_lsb_seed_rng(img, cfg, &mut rng, allow_single_byte_xor, check_bytes)?;
+        Some(SeedCrackHit {
+            seed_label: seed.to_string(),
+            xor_key: xk,
+            preview,
+            bytes,
+        })
     })
+}
+
+/// Multi-core CPython `random.seed("passphrase")` wordlist LSB seed cracker.
+pub fn crack_mt19937_lsb_wordlist(
+    img: &RgbaImage,
+    cfg: &LsbConfig,
+    words: &[String],
+    allow_single_byte_xor: bool,
+    prefix_bytes: usize,
+) -> Option<SeedCrackHit> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || words.is_empty() {
+        return None;
+    }
+    let check_bytes = prefix_bytes.clamp(32, 512);
+
+    words.par_iter().find_map_first(|word| {
+        let mut rng = if let Ok(n) = word.parse::<u64>() {
+            PyMt19937::seed_u64(n)
+        } else {
+            PyMt19937::seed_str(word)
+        };
+        let (xk, preview, bytes) =
+            check_lsb_seed_rng(img, cfg, &mut rng, allow_single_byte_xor, check_bytes)?;
+        Some(SeedCrackHit {
+            seed_label: word.clone(),
+            xor_key: xk,
+            preview,
+            bytes,
+        })
+    })
+}
+
+fn check_xor_stream_rng(
+    ciphertext: &[u8],
+    known_prefixes: &[&[u8]],
+    rng_prefix: &mut PyMt19937,
+    rng_full: PyMt19937,
+) -> Option<(String, Vec<u8>)> {
+    let max_pref = known_prefixes.iter().map(|p| p.len()).max().unwrap_or(0);
+    if ciphertext.len() < max_pref.max(4) {
+        return None;
+    }
+    let mut ks = [0u8; 16];
+    let check_len = max_pref.min(16);
+    for slot in ks.iter_mut().take(check_len) {
+        *slot = (rng_prefix.next_u32() >> 24) as u8;
+    }
+    for &pref in known_prefixes {
+        let mut matched = true;
+        for (i, &pb) in pref.iter().enumerate() {
+            if (ciphertext[i] ^ ks[i]) != pb {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            let mut full_rng = rng_full;
+            let decoded: Vec<u8> = ciphertext
+                .iter()
+                .map(|&c| c ^ ((full_rng.next_u32() >> 24) as u8))
+                .collect();
+            return Some((ascii_preview(&decoded[..decoded.len().min(160)]), decoded));
+        }
+    }
+    None
 }
 
 /// Multi-core CPython `random.seed(seed); bytes(random.getrandbits(8) for _ in payload)` XOR stream cracker.
@@ -160,41 +254,44 @@ pub fn crack_mt19937_xor_stream(
     if ciphertext.len() < 4 || min_seed > max_seed {
         return None;
     }
-    let max_pref = known_prefixes.iter().map(|p| p.len()).max().unwrap_or(0);
-    if ciphertext.len() < max_pref {
-        return None;
-    }
-
     (min_seed..=max_seed).into_par_iter().find_map_first(|seed| {
         let mut rng = PyMt19937::seed_u64(seed);
-        let mut ks = [0u8; 16];
-        let check_len = max_pref.min(16);
-        for slot in ks.iter_mut().take(check_len) {
-            *slot = (rng.next_u32() >> 24) as u8; // CPython random.getrandbits(8)
-        }
-        for &pref in known_prefixes {
-            let mut matched = true;
-            for (i, &pb) in pref.iter().enumerate() {
-                if (ciphertext[i] ^ ks[i]) != pb {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
-                let mut full_rng = PyMt19937::seed_u64(seed);
-                let decoded: Vec<u8> = ciphertext
-                    .iter()
-                    .map(|&c| c ^ ((full_rng.next_u32() >> 24) as u8))
-                    .collect();
-                return Some(SeedCrackHit {
-                    seed,
-                    xor_key: 0,
-                    preview: ascii_preview(&decoded[..decoded.len().min(160)]),
-                    bytes: decoded,
-                });
-            }
-        }
-        None
+        let rng_full = rng.clone();
+        let (preview, bytes) =
+            check_xor_stream_rng(ciphertext, known_prefixes, &mut rng, rng_full)?;
+        Some(SeedCrackHit {
+            seed_label: seed.to_string(),
+            xor_key: 0,
+            preview,
+            bytes,
+        })
+    })
+}
+
+/// Multi-core CPython `random.seed("passphrase")` wordlist XOR keystream cracker.
+pub fn crack_mt19937_xor_stream_wordlist(
+    ciphertext: &[u8],
+    known_prefixes: &[&[u8]],
+    words: &[String],
+) -> Option<SeedCrackHit> {
+    if ciphertext.len() < 4 || words.is_empty() {
+        return None;
+    }
+    words.par_iter().find_map_first(|word| {
+        let mut rng = if let Ok(n) = word.parse::<u64>() {
+            PyMt19937::seed_u64(n)
+        } else {
+            PyMt19937::seed_str(word)
+        };
+        let rng_full = rng.clone();
+        let (preview, bytes) =
+            check_xor_stream_rng(ciphertext, known_prefixes, &mut rng, rng_full)?;
+        Some(SeedCrackHit {
+            seed_label: word.clone(),
+            xor_key: 0,
+            preview,
+            bytes,
+        })
     })
 }
 
@@ -532,7 +629,7 @@ mod tests {
             ..Default::default()
         };
         let hit = crack_mt19937_lsb_seed(&img, &cfg, 4100, 4300, true, 48).unwrap();
-        assert_eq!(hit.seed, target_seed);
+        assert_eq!(hit.seed_label, target_seed.to_string());
         assert_eq!(hit.xor_key, xor_key);
         assert!(hit.preview.contains("flag{cracked_blind_4219}"));
     }
@@ -548,7 +645,7 @@ mod tests {
             .collect();
 
         let hit = crack_mt19937_xor_stream(&cipher, &[b"flag{", b"CTF{"], 7000, 8000).unwrap();
-        assert_eq!(hit.seed, seed);
+        assert_eq!(hit.seed_label, seed.to_string());
         assert_eq!(&hit.bytes, plain);
     }
 
@@ -578,5 +675,52 @@ mod tests {
         text.push_str("text\nhello \t \t\t \t\n"); // ' \t \t\t \t' = 01011101 (incomplete byte or add 16 bits)
         let hits = detect_text_stego(text.as_bytes());
         assert!(hits.iter().any(|h| h.kind == "Unicode Zero-Width" && h.decoded == "ZW"));
+    }
+
+    #[test]
+    fn wordlist_lsb_and_xor_stream_crack_passphrase_seeds() {
+        // 1. Wordlist LSB shuffle with passphrase "dragonfly"
+        let w = 32u32;
+        let h = 32u32;
+        let total = (w * h) as usize;
+        let secret = b"flag{passphrase_lsb_ok}\x00";
+        let mut img = RgbaImage::from_pixel(w, h, Rgba([100, 120, 140, 255]));
+        let mut rng = PyMt19937::seed_str("dragonfly");
+        let perm = rng.python_shuffle_indices(total);
+        for (bi, &px_idx) in perm.iter().enumerate() {
+            let byte_idx = bi / 8;
+            if byte_idx >= secret.len() {
+                break;
+            }
+            let bit = (secret[byte_idx] >> (7 - (bi % 8))) & 1;
+            let x = (px_idx % w as usize) as u32;
+            let y = (px_idx / w as usize) as u32;
+            let mut p = img.get_pixel(x, y).0;
+            p[2] = (p[2] & !1) | bit;
+            img.put_pixel(x, y, Rgba(p));
+        }
+
+        let words = vec!["wrong1".to_string(), "dragonfly".to_string(), "wrong2".to_string()];
+        let cfg = LsbConfig {
+            r_mask: 0,
+            g_mask: 0,
+            b_mask: 1,
+            a_mask: 0,
+            ..Default::default()
+        };
+        let hit = crack_mt19937_lsb_wordlist(&img, &cfg, &words, true, 48).unwrap();
+        assert_eq!(hit.seed_label, "dragonfly");
+        assert!(hit.preview.contains("flag{passphrase_lsb_ok}"));
+
+        // 2. Wordlist XOR keystream with passphrase "dragonfly"
+        let mut k_rng = PyMt19937::seed_str("dragonfly");
+        let plain = b"flag{passphrase_stream}";
+        let cipher: Vec<u8> = plain
+            .iter()
+            .map(|&b| b ^ ((k_rng.next_u32() >> 24) as u8))
+            .collect();
+        let xhit = crack_mt19937_xor_stream_wordlist(&cipher, &[b"flag{", b"CTF{"], &words).unwrap();
+        assert_eq!(xhit.seed_label, "dragonfly");
+        assert_eq!(&xhit.bytes, plain);
     }
 }

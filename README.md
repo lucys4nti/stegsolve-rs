@@ -39,12 +39,15 @@ stegsolve-rs repair-png broken.png --max-dim 4096 --out fixed.png
 stegsolve-rs reorder-png shuffled.png --out reordered.png
 stegsolve-rs recover-palette camouflaged.png --out-gray idx_gray.png --out-lsb idx_lsb.png
 
-# 3. Crack unknown CPython MT19937 LSB seeds or PRNG XOR keystreams blindly
+# 3. Crack unknown CPython MT19937 LSB seeds (integer range, timestamp window, or passphrase wordlist)
 stegsolve-rs crack-seed challenge.png --bits b0 --min-seed 0 --max-seed 20000 --xor
-stegsolve-rs crack-prng-xor cipher.bin --max-seed 200000 --out decrypted.bin
+stegsolve-rs crack-seed challenge.png --bits b0 --wordlist rockyou.txt --xor
+stegsolve-rs crack-prng-xor cipher.bin --around-ts 1765000000 --window-sec 86400 --out decrypted.bin
+stegsolve-rs crack-prng-xor cipher.bin --wordlist rockyou.txt --out decrypted.bin
 
-# 4. Non-linear LSB traversals, PVD, zero-width text & binary entropy scan
+# 4. Non-linear LSB traversals (including string-seed MT19937), PVD, zero-width text & entropy scan
 stegsolve-rs extract challenge.png --bits r0 --traversal hilbert --carve --xor-bruteforce
+stegsolve-rs extract challenge.png --bits b0 --traversal mt19937 --str-seed ctf_secret --xor-bruteforce
 stegsolve-rs pvd image.png --channel 0 --out pvd.bin
 stegsolve-rs text-stego document.txt
 stegsolve-rs entropy image.png --window 256

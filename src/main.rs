@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 use crypto_carve::{
     bruteforce_single_byte_xor, decode_bitstring_ascii, scan_magic_signatures,
 };
-use ctf_image::{MultiFrameOp, PixelTraversal, combine_all_frames};
+use ctf_image::{MultiFrameOp, PixelTraversal, PyMt19937, combine_all_frames};
 use engine::{
     CombineOp, LsbConfig, PlaneMode, auto_scan_lsb, combine_images, extract_lsb_bytes,
     extract_printable_runs, load_image_frames, render_plane,
@@ -28,7 +28,8 @@ use png_forensics::{
 use rayon::prelude::*;
 use std::path::PathBuf;
 use ultimate_stego::{
-    crack_mt19937_lsb_seed, crack_mt19937_xor_stream, detect_text_stego, extract_pvd_bytes,
+    crack_mt19937_lsb_seed, crack_mt19937_lsb_wordlist, crack_mt19937_xor_stream,
+    crack_mt19937_xor_stream_wordlist, detect_text_stego, extract_lsb_with_rng, extract_pvd_bytes,
     scan_binary_entropy,
 };
 
@@ -91,6 +92,9 @@ enum Commands {
         traversal: String,
         #[arg(long, default_value_t = 1337)]
         seed: u64,
+        /// Optional Python string passphrase seed (`random.seed("...")`) for mt19937 traversal
+        #[arg(long)]
+        str_seed: Option<String>,
         #[arg(long)]
         rgb_parity: bool,
         #[arg(long)]
@@ -104,7 +108,7 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Multi-core CPython random.seed(N) MT19937 LSB seed cracker (with optional 1-byte XOR diff match)
+    /// Multi-core CPython random.seed(N) / random.seed("pass") MT19937 LSB seed cracker
     CrackSeed {
         file: PathBuf,
         #[arg(long, default_value = "b0")]
@@ -115,12 +119,20 @@ enum Commands {
         min_seed: u64,
         #[arg(long, default_value_t = 20000)]
         max_seed: u64,
+        /// Optional wordlist file (one passphrase/number per line) for string-seed cracking
+        #[arg(long)]
+        wordlist: Option<PathBuf>,
+        /// Optional center Unix timestamp; searches [ts - window_sec ..= ts + window_sec]
+        #[arg(long)]
+        around_ts: Option<u64>,
+        #[arg(long, default_value_t = 86400)]
+        window_sec: u64,
         #[arg(long)]
         xor: bool,
         #[arg(long, default_value_t = 64)]
         prefix_bytes: usize,
     },
-    /// Multi-core CPython random.getrandbits(8) PRNG XOR keystream seed cracker against known flag prefixes
+    /// Multi-core CPython random.getrandbits(8) PRNG XOR keystream seed cracker (range, timestamp window, or wordlist)
     CrackPrngXor {
         file: PathBuf,
         #[arg(long, default_value = "flag{")]
@@ -129,6 +141,12 @@ enum Commands {
         min_seed: u64,
         #[arg(long, default_value_t = 200000)]
         max_seed: u64,
+        #[arg(long)]
+        wordlist: Option<PathBuf>,
+        #[arg(long)]
+        around_ts: Option<u64>,
+        #[arg(long, default_value_t = 86400)]
+        window_sec: u64,
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -462,6 +480,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             col_major,
             traversal,
             seed,
+            str_seed,
             rgb_parity,
             lsb_bytes,
             xor_bruteforce,
@@ -489,7 +508,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_bytes,
                 ..Default::default()
             };
-            let bytes = extract_lsb_bytes(&frames[0], &cfg);
+            let bytes = if let Some(ref pass) = str_seed {
+                let mut rng = PyMt19937::seed_str(pass);
+                extract_lsb_with_rng(&frames[0], &cfg, &mut rng, max_bytes)
+            } else {
+                extract_lsb_bytes(&frames[0], &cfg)
+            };
             if let Some(out_path) = out {
                 std::fs::write(&out_path, &bytes)?;
                 println!("Saved {} bytes to {}", bytes.len(), out_path.display());
@@ -517,6 +541,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             order,
             min_seed,
             max_seed,
+            wordlist,
+            around_ts,
+            window_sec,
             xor,
             prefix_bytes,
         }) => {
@@ -530,18 +557,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 channel_order: parse_channel_order(&order),
                 ..Default::default()
             };
-            println!(
-                "Cracking CPython MT19937 seeds {min_seed}..={max_seed} (bits={bits}, xor={xor})..."
-            );
-            if let Some(hit) =
-                crack_mt19937_lsb_seed(&frames[0], &cfg, min_seed, max_seed, xor, prefix_bytes)
-            {
+            let hit_opt = if let Some(wl_path) = wordlist {
+                let text = std::fs::read_to_string(&wl_path)?;
+                let words: Vec<String> = text.lines().map(|l| l.trim_end_matches('\r').to_string()).filter(|l| !l.is_empty()).collect();
+                println!("Cracking CPython MT19937 wordlist ({} words, bits={bits}, xor={xor})...", words.len());
+                crack_mt19937_lsb_wordlist(&frames[0], &cfg, &words, xor, prefix_bytes)
+            } else {
+                let (lo, hi) = if let Some(ts) = around_ts {
+                    (ts.saturating_sub(window_sec), ts.saturating_add(window_sec))
+                } else {
+                    (min_seed, max_seed)
+                };
+                println!("Cracking CPython MT19937 seeds {lo}..={hi} (bits={bits}, xor={xor})...");
+                crack_mt19937_lsb_seed(&frames[0], &cfg, lo, hi, xor, prefix_bytes)
+            };
+            if let Some(hit) = hit_opt {
                 println!(
                     "[CRACKED] seed={} xor_key=0x{:02X} -> {}",
-                    hit.seed, hit.xor_key, hit.preview
+                    hit.seed_label, hit.xor_key, hit.preview
                 );
             } else {
-                println!("No MT19937 seed matched in range {min_seed}..={max_seed}.");
+                println!("No MT19937 seed matched.");
             }
         }
         Some(Commands::CrackPrngXor {
@@ -549,18 +585,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             prefix,
             min_seed,
             max_seed,
+            wordlist,
+            around_ts,
+            window_sec,
             out,
         }) => {
             let cipher = std::fs::read(&file)?;
             let pref_bytes = prefix.as_bytes();
-            let hit = crack_mt19937_xor_stream(
-                &cipher,
-                &[pref_bytes, b"flag{", b"CTF{", b"\x89PNG", b"PK\x03\x04"],
-                min_seed,
-                max_seed,
-            )
+            let hit = if let Some(wl_path) = wordlist {
+                let text = std::fs::read_to_string(&wl_path)?;
+                let words: Vec<String> = text.lines().map(|l| l.trim_end_matches('\r').to_string()).filter(|l| !l.is_empty()).collect();
+                crack_mt19937_xor_stream_wordlist(
+                    &cipher,
+                    &[pref_bytes, b"flag{", b"CTF{", b"\x89PNG", b"PK\x03\x04"],
+                    &words,
+                )
+            } else {
+                let (lo, hi) = if let Some(ts) = around_ts {
+                    (ts.saturating_sub(window_sec), ts.saturating_add(window_sec))
+                } else {
+                    (min_seed, max_seed)
+                };
+                crack_mt19937_xor_stream(
+                    &cipher,
+                    &[pref_bytes, b"flag{", b"CTF{", b"\x89PNG", b"PK\x03\x04"],
+                    lo,
+                    hi,
+                )
+            }
             .ok_or("No matching CPython PRNG XOR keystream seed found")?;
-            println!("[CRACKED PRNG XOR] seed={} -> {}", hit.seed, hit.preview);
+            println!("[CRACKED PRNG XOR] seed={} -> {}", hit.seed_label, hit.preview);
             if let Some(p) = out {
                 std::fs::write(&p, &hit.bytes)?;
                 println!("Saved {} decrypted bytes to {}", hit.bytes.len(), p.display());

@@ -6,7 +6,7 @@ use crate::crypto_carve::{
     CarvedHit, XorCandidate, ascii_preview, bruteforce_single_byte_xor, format_hex_dump,
     scan_magic_signatures, try_zlib_decompress, xor_with_key,
 };
-use crate::ctf_image::{MultiFrameOp, PixelTraversal, combine_all_frames};
+use crate::ctf_image::{MultiFrameOp, PixelTraversal, PyMt19937, combine_all_frames};
 use crate::engine::{
     CombineOp, FileAudit, LsbConfig, PlaneMode, auto_scan_lsb, combine_images, extract_lsb_bytes,
     extract_printable_runs, load_image_frames, load_image_frames_from_bytes, render_plane,
@@ -16,7 +16,8 @@ use crate::png_forensics::{
     reorder_shuffled_idat_png, repair_png_ihdr,
 };
 use crate::ultimate_stego::{
-    crack_mt19937_lsb_seed, crack_mt19937_xor_stream, detect_text_stego, extract_pvd_bytes,
+    crack_mt19937_lsb_seed, crack_mt19937_lsb_wordlist, crack_mt19937_xor_stream,
+    crack_mt19937_xor_stream_wordlist, detect_text_stego, extract_lsb_with_rng, extract_pvd_bytes,
     scan_binary_entropy,
 };
 use eframe::egui;
@@ -403,25 +404,35 @@ impl StegSolveApp {
                 2 => [3, 0, 1, 2], // ARGB
                 _ => [1, 2, 0, 3], // GBRA
             };
-            let seed = self.prng_seed_str.trim().parse::<u64>().unwrap_or(1337);
-            self.lsb_cfg.traversal = match self.traversal_preset {
-                0 => PixelTraversal::RowMajor,
-                1 => PixelTraversal::ColumnMajor,
-                2 => PixelTraversal::ZigZag,
-                3 => PixelTraversal::SpiralInward,
-                4 => PixelTraversal::HilbertCurve,
-                5 => PixelTraversal::PyRandomShuffle(seed),
-                _ => PixelTraversal::SplitMixShuffle(seed),
+            let seed_txt = self.prng_seed_str.trim();
+            let seed_num = seed_txt.parse::<u64>().ok();
+            let bytes = if self.traversal_preset == 5 && seed_num.is_none() {
+                let mut rng = PyMt19937::seed_str(seed_txt);
+                self.status_msg = format!("Extracted via CPython str seed '{seed_txt}'");
+                extract_lsb_with_rng(frame, &self.lsb_cfg, &mut rng, self.lsb_cfg.max_bytes)
+            } else {
+                let seed = seed_num.unwrap_or(1337);
+                self.lsb_cfg.traversal = match self.traversal_preset {
+                    0 => PixelTraversal::RowMajor,
+                    1 => PixelTraversal::ColumnMajor,
+                    2 => PixelTraversal::ZigZag,
+                    3 => PixelTraversal::SpiralInward,
+                    4 => PixelTraversal::HilbertCurve,
+                    5 => PixelTraversal::PyRandomShuffle(seed),
+                    _ => PixelTraversal::SplitMixShuffle(seed),
+                };
+                extract_lsb_bytes(frame, &self.lsb_cfg)
             };
-            let bytes = extract_lsb_bytes(frame, &self.lsb_cfg);
             let preview_len = bytes.len().min(4096);
             self.extracted_ascii = ascii_preview(&bytes[..preview_len]);
             self.extracted_runs = extract_printable_runs(&bytes, 5).into_iter().take(40).collect();
-            self.status_msg = format!(
-                "Extracted {} bytes ({})",
-                bytes.len(),
-                self.lsb_cfg.traversal.label()
-            );
+            if seed_num.is_some() || self.traversal_preset != 5 {
+                self.status_msg = format!(
+                    "Extracted {} bytes ({})",
+                    bytes.len(),
+                    self.lsb_cfg.traversal.label()
+                );
+            }
             self.extracted_bytes = bytes;
         }
     }
@@ -952,14 +963,40 @@ impl eframe::App for StegSolveApp {
                                     _ => [1, 2, 0, 3],
                                 };
                                 if let Some(hit) = crack_mt19937_lsb_seed(frame, &self.lsb_cfg, 0, 20_000, true, 64) {
-                                    self.prng_seed_str = hit.seed.to_string();
+                                    self.prng_seed_str = hit.seed_label.clone();
                                     self.traversal_preset = 5;
                                     self.extracted_ascii = ascii_preview(&hit.bytes);
                                     self.extracted_runs = extract_printable_runs(&hit.bytes, 4);
                                     self.extracted_bytes = hit.bytes;
-                                    self.status_msg = format!("CRACKED MT19937 seed={} xor=0x{:02X}!", hit.seed, hit.xor_key);
+                                    self.status_msg = format!("CRACKED MT19937 seed={} xor=0x{:02X}!", hit.seed_label, hit.xor_key);
                                 } else {
                                     self.status_msg = "No MT19937 seed matched in 0..=20000 for current bit mask".to_string();
+                                }
+                            }
+                        }
+                        if ui.button("Wordlist Crack (MT19937)...").clicked() {
+                            if let (Some(frame), Some(wl)) = (
+                                self.frames.get(self.frame_idx),
+                                rfd::FileDialog::new().add_filter("Wordlist", &["txt"]).pick_file(),
+                            ) {
+                                if let Ok(txt) = std::fs::read_to_string(&wl) {
+                                    let words: Vec<String> = txt.lines().map(|l| l.trim_end_matches('\r').to_string()).filter(|l| !l.is_empty()).collect();
+                                    self.lsb_cfg.channel_order = match self.channel_preset {
+                                        0 => [0, 1, 2, 3],
+                                        1 => [2, 1, 0, 3],
+                                        2 => [3, 0, 1, 2],
+                                        _ => [1, 2, 0, 3],
+                                    };
+                                    if let Some(hit) = crack_mt19937_lsb_wordlist(frame, &self.lsb_cfg, &words, true, 64) {
+                                        self.prng_seed_str = hit.seed_label.clone();
+                                        self.traversal_preset = 5;
+                                        self.extracted_ascii = ascii_preview(&hit.bytes);
+                                        self.extracted_runs = extract_printable_runs(&hit.bytes, 4);
+                                        self.extracted_bytes = hit.bytes;
+                                        self.status_msg = format!("WORDLIST CRACKED seed='{}' xor=0x{:02X}!", hit.seed_label, hit.xor_key);
+                                    } else {
+                                        self.status_msg = format!("Wordlist ({} entries) did not match", words.len());
+                                    }
                                 }
                             }
                         }
@@ -1073,10 +1110,23 @@ impl eframe::App for StegSolveApp {
                     ui.horizontal_wrapped(|ui| {
                         if !self.carver_bytes.is_empty() && ui.button("Crack PRNG XOR Stream (0..200k)").clicked() {
                             if let Some(hit) = crack_mt19937_xor_stream(&self.carver_bytes, &[b"flag{", b"CTF{", b"\x89PNG", b"PK\x03\x04"], 0, 200_000) {
-                                let seed = hit.seed;
-                                self.send_to_carver(&format!("CRACKED PRNG XOR seed={seed}"), hit.bytes);
+                                let label = hit.seed_label.clone();
+                                self.send_to_carver(&format!("CRACKED PRNG XOR seed={label}"), hit.bytes);
                             } else {
                                 self.status_msg = "No CPython PRNG XOR keystream matched in 0..=200000".to_string();
+                            }
+                        }
+                        if !self.carver_bytes.is_empty() && ui.button("Wordlist PRNG XOR...").clicked() {
+                            if let Some(wl) = rfd::FileDialog::new().add_filter("Wordlist", &["txt"]).pick_file() {
+                                if let Ok(txt) = std::fs::read_to_string(&wl) {
+                                    let words: Vec<String> = txt.lines().map(|l| l.trim_end_matches('\r').to_string()).filter(|l| !l.is_empty()).collect();
+                                    if let Some(hit) = crack_mt19937_xor_stream_wordlist(&self.carver_bytes, &[b"flag{", b"CTF{", b"\x89PNG", b"PK\x03\x04"], &words) {
+                                        let label = hit.seed_label.clone();
+                                        self.send_to_carver(&format!("CRACKED PRNG XOR seed='{label}'"), hit.bytes);
+                                    } else {
+                                        self.status_msg = format!("Wordlist ({} entries) did not match PRNG XOR", words.len());
+                                    }
+                                }
                             }
                         }
                         if !self.carver_bytes.is_empty() && ui.button("Zero-Width / SNOW Decode").clicked() {
