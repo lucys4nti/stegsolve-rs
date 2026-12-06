@@ -66,6 +66,7 @@ pub struct PngForensicsReport {
     pub filter_bitstream_ascii: Option<String>,
     pub filter_raw_ascii: Option<String>,
     pub apng_frames_count: usize,
+    pub apng_delay_candidates: Vec<String>,
     pub exif: Option<ExifSummary>,
     pub text_notes: Vec<String>,
 }
@@ -86,6 +87,8 @@ pub fn analyze_png(raw: &[u8]) -> Option<PngForensicsReport> {
     let mut plte_entries = Vec::new();
     let mut idat_concat = Vec::new();
     let mut apng_frames_count = 0usize;
+    let mut apng_delay_nums: Vec<u32> = Vec::new();
+    let mut apng_delay_dens: Vec<u32> = Vec::new();
     let mut exif: Option<ExifSummary> = None;
     let mut text_notes = Vec::new();
 
@@ -206,6 +209,12 @@ pub fn analyze_png(raw: &[u8]) -> Option<PngForensicsReport> {
             }
             "fcTL" => {
                 apng_frames_count += 1;
+                if data.len() >= 24 {
+                    let dn = u16::from_be_bytes([data[20], data[21]]) as u32;
+                    let dd = u16::from_be_bytes([data[22], data[23]]) as u32;
+                    apng_delay_nums.push(dn);
+                    apng_delay_dens.push(dd);
+                }
             }
             _ => {
                 let is_standard = matches!(
@@ -317,6 +326,8 @@ pub fn analyze_png(raw: &[u8]) -> Option<PngForensicsReport> {
         }
     }
 
+    let apng_delay_candidates = decode_apng_delays(&apng_delay_nums, &apng_delay_dens);
+
     Some(PngForensicsReport {
         ihdr,
         chunks,
@@ -330,6 +341,7 @@ pub fn analyze_png(raw: &[u8]) -> Option<PngForensicsReport> {
         filter_bitstream_ascii,
         filter_raw_ascii,
         apng_frames_count,
+        apng_delay_candidates,
         exif,
         text_notes,
     })
@@ -520,7 +532,58 @@ pub fn audit_gif_delays(raw: &[u8]) -> Option<GifDelayAudit> {
     })
 }
 
-#[inline]
+fn decode_two_value_delays(delays: &[u32], unit: &str) -> Vec<String> {
+    let mut distinct = delays.to_vec();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() != 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let (a, b) = (distinct[0], distinct[1]);
+    for (zero_val, label) in [
+        (a, format!("{a}{unit}=0, {b}{unit}=1")),
+        (b, format!("{b}{unit}=0, {a}{unit}=1")),
+    ] {
+        let bits: Vec<u8> = delays.iter().map(|&d| if d == zero_val { 0 } else { 1 }).collect();
+        let msb_bytes: Vec<u8> = bits
+            .chunks_exact(8)
+            .map(|c| c.iter().fold(0u8, |acc, &bit| (acc << 1) | bit))
+            .collect();
+        if msb_bytes.iter().filter(|&&x| (0x20..=0x7E).contains(&x)).count() >= 2 {
+            out.push(format!("{label} (MSB): {}", ascii_preview(&msb_bytes)));
+        }
+        let lsb_bytes: Vec<u8> = bits
+            .chunks_exact(8)
+            .map(|c| {
+                c.iter()
+                    .enumerate()
+                    .fold(0u8, |acc, (idx, &bit)| acc | (bit << idx))
+            })
+            .collect();
+        if lsb_bytes.iter().filter(|&&x| (0x20..=0x7E).contains(&x)).count() >= 2 {
+            out.push(format!("{label} (LSB): {}", ascii_preview(&lsb_bytes)));
+        }
+    }
+    out
+}
+
+fn decode_apng_delays(delay_nums: &[u32], delay_dens: &[u32]) -> Vec<String> {
+    if delay_nums.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let num_bytes: Vec<u8> = delay_nums.iter().filter_map(|&v| u8::try_from(v).ok()).collect();
+    if num_bytes.iter().filter(|&&b| (0x20..=0x7E).contains(&b)).count() >= 4 {
+        out.push(format!("fcTL delay_num as ASCII: {}", ascii_preview(&num_bytes)));
+    }
+    let den_bytes: Vec<u8> = delay_dens.iter().filter_map(|&v| u8::try_from(v).ok()).collect();
+    if den_bytes.iter().filter(|&&b| (0x20..=0x7E).contains(&b)).count() >= 4 {
+        out.push(format!("fcTL delay_den as ASCII: {}", ascii_preview(&den_bytes)));
+    }
+    out.extend(decode_two_value_delays(delay_nums, ""));
+    out
+}
 fn is_valid_zlib_header(data: &[u8]) -> bool {
     if data.len() < 2 {
         return false;
@@ -931,5 +994,30 @@ mod tests {
         let (_, lsb_img) = recover_indexed_png_views(&png).unwrap();
         assert_eq!(lsb_img.get_pixel(0, 0).0[0], 255);
         assert_eq!(lsb_img.get_pixel(1, 0).0[0], 0);
+    }
+
+    #[test]
+    fn apng_fctl_delay_ascii_decoded() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+        png.extend_from_slice(&make_chunk(b"IHDR", &ihdr));
+        for (i, &ch) in b"FLAG:TEST".iter().enumerate() {
+            let mut fctl = vec![0u8; 26];
+            fctl[0..4].copy_from_slice(&(i as u32).to_be_bytes());
+            fctl[20..22].copy_from_slice(&(ch as u16).to_be_bytes());
+            fctl[22..24].copy_from_slice(&10u16.to_be_bytes());
+            png.extend_from_slice(&make_chunk(b"fcTL", &fctl));
+        }
+        png.extend_from_slice(&make_chunk(b"IEND", &[]));
+        let rep = analyze_png(&png).unwrap();
+        assert_eq!(rep.apng_frames_count, 9);
+        assert!(
+            rep.apng_delay_candidates
+                .iter()
+                .any(|c| c.contains("FLAG:TEST"))
+        );
     }
 }

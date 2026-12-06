@@ -1,12 +1,12 @@
-use crate::crypto_carve::{bruteforce_single_byte_xor, scan_magic_signatures};
+use crate::crypto_carve::{ascii_preview, bruteforce_single_byte_xor, scan_magic_signatures};
 use crate::ctf_image::{
     ChannelChiSquare, PixelTraversal, chi_square_lsb_report, generate_traversal_coords,
 };
 use crate::jpeg_forensics::{JpegForensicsReport, analyze_jpeg};
 use crate::png_forensics::{GifDelayAudit, PngForensicsReport, analyze_png, audit_gif_delays};
 use crate::ultimate_stego::{
-    LsbMatchingStat, TextStegoHit, detect_lsb_matching_pm1, detect_text_stego,
-    render_block_entropy_heatmap, render_pvd_heatmap,
+    LsbMatchingStat, TextStegoHit, auto_scan_emd, auto_scan_pvd, detect_lsb_matching_pm1,
+    detect_text_stego, render_block_entropy_heatmap, render_pvd_heatmap,
 };
 use image::{AnimationDecoder, DynamicImage, ImageFormat, Rgba, RgbaImage, codecs::gif::GifDecoder};
 use rayon::prelude::*;
@@ -511,6 +511,54 @@ pub fn extract_printable_runs(bytes: &[u8], min_len: usize) -> Vec<String> {
     runs
 }
 
+fn decode_b64_bytes(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.trim_end_matches('=').as_bytes();
+    if bytes.len() < 8 || s.len() % 4 != 0 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in bytes {
+        buf = (buf << 6) | val(b)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    if out.len() >= 4 && out.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn try_decode_base64_candidate(run: &str) -> Option<String> {
+    let candidate = run
+        .split_once(':')
+        .map(|(_, rhs)| rhs)
+        .unwrap_or(run)
+        .trim();
+    if candidate.len() >= 8 {
+        if let Some(dec) = decode_b64_bytes(candidate) {
+            return Some(String::from_utf8_lossy(&dec).to_string());
+        }
+    }
+    None
+}
+
 pub fn auto_scan_lsb(img: &RgbaImage) -> Vec<(String, Vec<String>)> {
     let presets = [
         ("RGB bit0 (row)", LsbConfig { r_mask: 1, g_mask: 1, b_mask: 1, a_mask: 0, max_bytes: 16384, ..Default::default() }),
@@ -520,6 +568,10 @@ pub fn auto_scan_lsb(img: &RgbaImage) -> Vec<(String, Vec<String>)> {
         ("B bit0 (row)", LsbConfig { r_mask: 0, g_mask: 0, b_mask: 1, a_mask: 0, max_bytes: 16384, ..Default::default() }),
         ("A bit0 (row)", LsbConfig { r_mask: 0, g_mask: 0, b_mask: 0, a_mask: 1, max_bytes: 16384, ..Default::default() }),
         ("BGR bit0 (row)", LsbConfig { r_mask: 1, g_mask: 1, b_mask: 1, a_mask: 0, channel_order: [2, 1, 0, 3], max_bytes: 16384, ..Default::default() }),
+        ("RGB bit0 (step=2)", LsbConfig { r_mask: 1, g_mask: 1, b_mask: 1, a_mask: 0, traversal: PixelTraversal::RowStep2, max_bytes: 16384, ..Default::default() }),
+        ("BGR bit0 (step=2)", LsbConfig { r_mask: 1, g_mask: 1, b_mask: 1, a_mask: 0, channel_order: [2, 1, 0, 3], traversal: PixelTraversal::RowStep2, max_bytes: 16384, ..Default::default() }),
+        ("R bit0 (step=2)", LsbConfig { r_mask: 1, g_mask: 0, b_mask: 0, a_mask: 0, traversal: PixelTraversal::RowStep2, max_bytes: 16384, ..Default::default() }),
+        ("RGB bit0 (step=3)", LsbConfig { r_mask: 1, g_mask: 1, b_mask: 1, a_mask: 0, traversal: PixelTraversal::RowStep3, max_bytes: 16384, ..Default::default() }),
         ("RGB bit0 (col)", LsbConfig { r_mask: 1, g_mask: 1, b_mask: 1, a_mask: 0, traversal: PixelTraversal::ColumnMajor, max_bytes: 16384, ..Default::default() }),
         ("RGB bit0 (zigzag)", LsbConfig { r_mask: 1, g_mask: 1, b_mask: 1, a_mask: 0, traversal: PixelTraversal::ZigZag, max_bytes: 16384, ..Default::default() }),
         ("RGB bit0 (spiral)", LsbConfig { r_mask: 1, g_mask: 1, b_mask: 1, a_mask: 0, traversal: PixelTraversal::SpiralInward, max_bytes: 16384, ..Default::default() }),
@@ -531,38 +583,342 @@ pub fn auto_scan_lsb(img: &RgbaImage) -> Vec<(String, Vec<String>)> {
     let mut hits = Vec::new();
     for (label, cfg) in presets {
         let data = extract_lsb_bytes(img, &cfg);
-        let mut interesting: Vec<String> = extract_printable_runs(&data, 6)
-            .into_iter()
-            .filter(|s| {
-                let low = s.to_ascii_lowercase();
-                low.contains("flag")
-                    || low.contains("ctf")
-                    || low.contains("http")
-                    || low.contains("pass")
-                    || low.contains("key")
-                    || s.chars().filter(|c| c.is_ascii_alphanumeric()).count() >= 6
-            })
-            .take(6)
-            .collect();
-
-        // Also check embedded magic headers / zlib / flags and top single-byte XOR hit!
-        for magic in scan_magic_signatures(&data).into_iter().take(2) {
-            interesting.push(format!("[MAGIC: {}] {} ({})", magic.kind, magic.details, magic.preview));
-        }
-        if let Some(xor_best) = bruteforce_single_byte_xor(&data, 1).into_iter().next() {
-            if xor_best.key[0] != 0 && xor_best.score >= 4500 {
-                interesting.push(format!(
-                    "[XOR key 0x{:02X}] {}",
-                    xor_best.key[0], xor_best.preview
-                ));
-            }
-        }
-
+        let interesting = summarize_extracted_findings(&data);
         if !interesting.is_empty() {
             hits.push((label.to_string(), interesting));
         }
     }
+
+    for (label, data) in auto_scan_pit_raw(img) {
+        let mut interesting = summarize_extracted_findings(&data);
+        if interesting.is_empty() {
+            interesting.push(ascii_preview(&data[..data.len().min(200)]));
+        }
+        hits.push((label, interesting));
+    }
+
+    for (label, data) in auto_scan_emd(img) {
+        let mut interesting = summarize_extracted_findings(&data);
+        if interesting.is_empty() {
+            interesting.push(ascii_preview(&data[..data.len().min(200)]));
+        }
+        hits.push((label, interesting));
+    }
+
+    for (label, data) in auto_scan_pvd(img) {
+        let mut interesting = summarize_extracted_findings(&data);
+        if interesting.is_empty() {
+            interesting.push(ascii_preview(&data[..data.len().min(200)]));
+        }
+        hits.push((label, interesting));
+    }
     hits
+}
+
+fn summarize_extracted_findings(data: &[u8]) -> Vec<String> {
+    let mut interesting: Vec<String> = Vec::new();
+    for s in extract_printable_runs(data, 6)
+        .into_iter()
+        .filter(|s| {
+            let low = s.to_ascii_lowercase();
+            low.contains("flag")
+                || low.contains("ctf")
+                || low.contains("http")
+                || low.contains("pass")
+                || low.contains("key")
+                || s.chars().filter(|c| c.is_ascii_alphanumeric()).count() >= 6
+        })
+        .take(6)
+    {
+        if let Some(b64) = try_decode_base64_candidate(&s) {
+            interesting.push(format!("{s}  ->  [Base64]: {b64}"));
+        } else {
+            interesting.push(s);
+        }
+    }
+
+    // Also check embedded magic headers / zlib / flags and top single-byte XOR hit!
+    for magic in scan_magic_signatures(data).into_iter().take(2) {
+        interesting.push(format!("[MAGIC: {}] {} ({})", magic.kind, magic.details, magic.preview));
+    }
+    if let Some(xor_best) = bruteforce_single_byte_xor(data, 1).into_iter().next() {
+        if xor_best.key[0] != 0 && xor_best.score >= 4500 {
+            interesting.push(format!(
+                "[XOR key 0x{:02X}] {}",
+                xor_best.key[0], xor_best.preview
+            ));
+        }
+    }
+    interesting
+}
+
+/// Configuration for Adnan Gutub's Pixel Indicator Technique (PIT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PitConfig {
+    pub indicator_channel: usize,
+    pub ch01: usize,
+    pub ch10: usize,
+    pub ch11_first: usize,
+    pub ch11_second: usize,
+    pub bits_per_channel: u8,
+    pub start_pixel: usize,
+    pub msb_first_bits: bool,
+    pub msb_first_bytes: bool,
+    pub max_bytes: usize,
+}
+
+impl Default for PitConfig {
+    fn default() -> Self {
+        Self {
+            indicator_channel: 1,
+            ch01: 0,
+            ch10: 2,
+            ch11_first: 2,
+            ch11_second: 0,
+            bits_per_channel: 2,
+            start_pixel: 0,
+            msb_first_bits: true,
+            msb_first_bytes: true,
+            max_bytes: 16384,
+        }
+    }
+}
+
+/// Detects an explicit 64-bit big-endian payload bit-length stored across the
+/// first 8 raw RGB bytes of row 0 (pixels `(0,0)`, `(0,1)`, `(0,2)[R,G]`), as used
+/// by Gutub PIT / Root-Me PIT encoders when reserving row 0 for metadata.
+pub fn detect_pit_row0_bitlen(img: &RgbaImage) -> Option<usize> {
+    let (w, h) = img.dimensions();
+    if w < 3 || h < 2 {
+        return None;
+    }
+    let p0 = img.get_pixel(0, 0).0;
+    let p1 = img.get_pixel(1, 0).0;
+    let p2 = img.get_pixel(2, 0).0;
+    let hdr = [p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1]];
+    let bits = u64::from_be_bytes(hdr);
+    if bits < 24 || bits % 8 != 0 {
+        return None;
+    }
+    let max_cap_bits = (w as u64) * ((h - 1) as u64) * 4;
+    if bits <= max_cap_bits {
+        Some((bits / 8) as usize)
+    } else {
+        None
+    }
+}
+
+/// Extracts hidden payload bytes using Pixel Indicator Technique (PIT).
+pub fn extract_pit_bytes(img: &RgbaImage, cfg: &PitConfig) -> Vec<u8> {
+    let (w, h) = img.dimensions();
+    let total_pixels = (w as usize).saturating_mul(h as usize);
+    if cfg.start_pixel >= total_pixels || cfg.max_bytes == 0 {
+        return Vec::new();
+    }
+    let bpc = cfg.bits_per_channel.clamp(1, 4);
+    let mut out = Vec::with_capacity(cfg.max_bytes.min(65536));
+    let mut cur_byte: u8 = 0;
+    let mut bit_count: u8 = 0;
+
+    let mut push_bit = |bit: u8, out: &mut Vec<u8>| -> bool {
+        if cfg.msb_first_bytes {
+            cur_byte = (cur_byte << 1) | (bit & 1);
+        } else {
+            cur_byte |= (bit & 1) << bit_count;
+        }
+        bit_count += 1;
+        if bit_count == 8 {
+            out.push(cur_byte);
+            cur_byte = 0;
+            bit_count = 0;
+            return out.len() >= cfg.max_bytes;
+        }
+        false
+    };
+
+    for px_idx in cfg.start_pixel..total_pixels {
+        let x = (px_idx % w as usize) as u32;
+        let y = (px_idx / w as usize) as u32;
+        let px = img.get_pixel(x, y).0;
+        let ind = px[cfg.indicator_channel.min(2)] & 3;
+        let (n_ch, chs) = match ind {
+            0 => (0usize, [0usize, 0usize]),
+            1 => (1, [cfg.ch01.min(2), 0]),
+            2 => (1, [cfg.ch10.min(2), 0]),
+            _ => (2, [cfg.ch11_first.min(2), cfg.ch11_second.min(2)]),
+        };
+        for &ch in &chs[..n_ch] {
+            let val = px[ch];
+            if cfg.msb_first_bits {
+                for bit_i in (0..bpc).rev() {
+                    if push_bit((val >> bit_i) & 1, &mut out) {
+                        return out;
+                    }
+                }
+            } else {
+                for bit_i in 0..bpc {
+                    if push_bit((val >> bit_i) & 1, &mut out) {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn score_pit_payload(data: &[u8], has_header: bool) -> i64 {
+    if data.is_empty() {
+        return 0;
+    }
+    let printable_cnt = data
+        .iter()
+        .filter(|&&b| (0x20..=0x7E).contains(&b) || matches!(b, b'\t' | b'\r' | b'\n'))
+        .count();
+    let ratio_pct = (printable_cnt * 100) / data.len();
+    let runs = extract_printable_runs(data, 6);
+    let max_run = runs.iter().map(|r| r.len()).max().unwrap_or(0);
+    let has_keyword = runs.iter().any(|r| {
+        let low = r.to_ascii_lowercase();
+        low.contains("flag")
+            || low.contains("ctf{")
+            || low.contains("rootme")
+            || low.contains("password")
+            || low.contains("secret")
+    });
+    let magic_at_0 = scan_magic_signatures(data)
+        .into_iter()
+        .any(|m| m.offset == 0);
+
+    if has_header {
+        if ratio_pct >= 80 || (ratio_pct >= 65 && (has_keyword || max_run >= 20)) || magic_at_0 {
+            return 10_000 + (ratio_pct as i64) * 50 + (max_run as i64) * 2
+                + if has_keyword { 5_000 } else { 0 }
+                + if magic_at_0 { 4_000 } else { 0 };
+        }
+        return 0;
+    }
+
+    let has_coherent_text = runs.iter().any(|r| {
+        let spaces = r.bytes().filter(|&b| b == b' ').count();
+        let alnum = r.bytes().filter(|b| b.is_ascii_alphanumeric()).count();
+        (r.len() >= 24 && spaces >= 2 && alnum * 10 >= r.len() * 6)
+            || (r.len() >= 14 && {
+                let low = r.to_ascii_lowercase();
+                low.contains("flag") || low.contains("ctf") || low.contains("root")
+            })
+    });
+
+    if has_keyword || has_coherent_text || magic_at_0 {
+        return 2_000 + (max_run as i64) * 10
+            + if has_keyword { 5_000 } else { 0 }
+            + if magic_at_0 { 4_000 } else { 0 };
+    }
+    0
+}
+
+/// Automatically scans common Pixel Indicator Technique (PIT) configurations
+/// (including Row-0 64-bit bit-length headers and headerless R/G/B indicator layouts).
+pub fn auto_scan_pit_raw(img: &RgbaImage) -> Vec<(String, Vec<u8>)> {
+    const CH_NAMES: [&str; 3] = ["R", "G", "B"];
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    if w < 4 || h < 2 {
+        return Vec::new();
+    }
+
+    let row0_len = detect_pit_row0_bitlen(img);
+    let mut start_modes: Vec<(usize, usize, bool)> = Vec::new();
+    if let Some(hdr_bytes) = row0_len {
+        start_modes.push((w, hdr_bytes.min(524_288), true));
+    }
+    start_modes.push((0, 8192, false));
+    if row0_len.is_none() {
+        start_modes.push((w, 8192, false));
+    }
+
+    let mut ranked: Vec<(i64, String, Vec<u8>)> = Vec::new();
+    for &(start_px, limit, has_header) in &start_modes {
+        for bpc in [2u8, 1u8] {
+            for ind in 0..3usize {
+                let c1 = (ind + 1) % 3;
+                let c2 = (ind + 2) % 3;
+                let mappings = [
+                    (c2, c1, c1, c2), // cyclic Gutub Table 1 (01=Ch2, 10=Ch1, 11=Ch1+Ch2)
+                    (c1, c2, c1, c2),
+                    (c1, c2, c2, c1),
+                    (c2, c1, c2, c1),
+                ];
+                for &(ch01, ch10, ch11_1, ch11_2) in &mappings {
+                    let probe_cfg = PitConfig {
+                        indicator_channel: ind,
+                        ch01,
+                        ch10,
+                        ch11_first: ch11_1,
+                        ch11_second: ch11_2,
+                        bits_per_channel: bpc,
+                        start_pixel: start_px,
+                        msb_first_bits: true,
+                        msb_first_bytes: true,
+                        max_bytes: limit.min(256),
+                    };
+                    let probe = extract_pit_bytes(img, &probe_cfg);
+                    let probe_score = score_pit_payload(&probe, has_header);
+                    if probe_score <= 0 {
+                        continue;
+                    }
+
+                    let full_cfg = PitConfig {
+                        max_bytes: limit,
+                        ..probe_cfg
+                    };
+                    let full = if limit <= 256 {
+                        probe
+                    } else {
+                        extract_pit_bytes(img, &full_cfg)
+                    };
+                    let full_score = score_pit_payload(&full, has_header);
+                    if full_score > 0 {
+                        let start_lbl = if start_px == w { "row1" } else { "px0" };
+                        let hdr_lbl = if has_header {
+                            format!(", hdr={} B", full.len())
+                        } else {
+                            String::new()
+                        };
+                        let label = format!(
+                            "PIT (ind={}, {}b, {}, 01={}/10={}/11={}{}{})",
+                            CH_NAMES[ind],
+                            bpc,
+                            start_lbl,
+                            CH_NAMES[ch01],
+                            CH_NAMES[ch10],
+                            CH_NAMES[ch11_1],
+                            CH_NAMES[ch11_2],
+                            hdr_lbl
+                        );
+                        ranked.push((full_score, label, full));
+                    }
+                }
+            }
+        }
+        // If we already found a strong header-exact PIT match, don't add weaker headerless probes.
+        if has_header && !ranked.is_empty() {
+            break;
+        }
+    }
+
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    if let Some(&(best_score, _, _)) = ranked.first() {
+        // When an exact high-confidence PIT hit matches (>= 90% printable or magic/flag), drop weak noisy swaps.
+        if best_score >= 14_500 {
+            ranked.retain(|&(s, _, _)| s + 1000 >= best_score);
+        }
+    }
+    ranked
+        .into_iter()
+        .take(2)
+        .map(|(_, label, bytes)| (label, bytes))
+        .collect()
 }
 
 pub struct FileAudit {
@@ -733,6 +1089,93 @@ mod tests {
         let x = combine_images(&a, &b, CombineOp::Xor);
         assert_eq!(x.get_pixel(0, 0).0, [0, 0, 0, 255]);
         assert_eq!(x.get_pixel(2, 1).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn strided_step2_and_base64_autoscan() {
+        let mut img = RgbaImage::from_pixel(128, 4, Rgba([255, 255, 255, 255]));
+        let payload = b"16:TFdmMDdyc01iaUE2\0";
+        let mut bit_idx = 0usize;
+        for px_idx in (0..128 * 4).step_by(2) {
+            let x = (px_idx % 128) as u32;
+            let y = (px_idx / 128) as u32;
+            let mut px = img.get_pixel(x, y).0;
+            for ch in 0..3 {
+                let byte_pos = bit_idx / 8;
+                if byte_pos >= payload.len() {
+                    break;
+                }
+                let bit = (payload[byte_pos] >> (7 - (bit_idx % 8))) & 1;
+                px[ch] = (px[ch] & !1) | bit;
+                bit_idx += 1;
+            }
+            img.put_pixel(x, y, Rgba(px));
+        }
+        let hits = auto_scan_lsb(&img);
+        assert!(
+            hits.iter().any(|(lbl, runs)| {
+                lbl == "RGB bit0 (step=2)" && runs.iter().any(|r| r.contains("LWf07rsMbiA6"))
+            }),
+            "expected step=2 Base64 decode hit in: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn pit_gutub_row0_header_auto_scan() {
+        // Construct an image large enough for a Gutub PIT payload starting at row 1 (y = 1)
+        let mut img = RgbaImage::from_pixel(128, 6, Rgba([120, 121, 122, 255]));
+        let secret = b"The flag for this challenge is : \"PiTiSAls0aSteg4n0gr4ph1eM3thod\" (PIT test payload)!";
+        let bit_len = (secret.len() * 8) as u64;
+        let hdr = bit_len.to_be_bytes();
+        img.put_pixel(0, 0, Rgba([hdr[0], hdr[1], hdr[2], 255]));
+        img.put_pixel(1, 0, Rgba([hdr[3], hdr[4], hdr[5], 255]));
+        img.put_pixel(2, 0, Rgba([hdr[6], hdr[7], 218, 255]));
+
+        // Encode secret bits using Green indicator (00=none, 01=R, 10=B, 11=B then R), 2b per channel.
+        let mut bits = Vec::with_capacity(secret.len() * 8);
+        for &b in secret {
+            for k in (0..8).rev() {
+                bits.push((b >> k) & 1);
+            }
+        }
+        let mut bi = 0usize;
+        let mut px_i = 0usize;
+        for y in 1..6u32 {
+            for x in 0..128u32 {
+                if bi >= bits.len() {
+                    break;
+                }
+                let g_ind = ((px_i % 3) + 1) as u8; // cycles 1, 2, 3
+                let mut px = img.get_pixel(x, y).0;
+                px[1] = (px[1] & !3) | g_ind;
+                let mut write_2b = |ch: usize| {
+                    if bi + 1 < bits.len() {
+                        let v2 = (bits[bi] << 1) | bits[bi + 1];
+                        px[ch] = (px[ch] & !3) | v2;
+                        bi += 2;
+                    }
+                };
+                match g_ind {
+                    1 => write_2b(0),
+                    2 => write_2b(2),
+                    3 => {
+                        write_2b(2);
+                        write_2b(0);
+                    }
+                    _ => {}
+                }
+                img.put_pixel(x, y, Rgba(px));
+                px_i += 1;
+            }
+        }
+
+        let hits = auto_scan_lsb(&img);
+        assert!(
+            hits.iter().any(|(lbl, runs)| {
+                lbl.starts_with("PIT (") && runs.iter().any(|r| r.contains("PiTiSAls0aSteg4n0gr4ph1eM3thod"))
+            }),
+            "expected PIT auto_scan_lsb hit: {hits:?}"
+        );
     }
 }
 

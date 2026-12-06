@@ -1,6 +1,6 @@
 [package]
 name = "stegsolve-rs"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Modern, fast Rust replacement for Stegsolve (GUI + CLI): bit-plane viewer, LSB extractor, dual-image combiners, GIF frames, metadata/trailing-byte audit, and WAV spectrograms."
 license = "MIT"
@@ -17,6 +17,7 @@ image = "0.25"
 rayon = "1.10"
 rfd = "0.15"
 rustfft = "6.2"
+symphonia = { version = "0.5", features = ["mp3", "pcm", "wav", "isomp4", "aac", "flac", "ogg", "vorbis"] }
 
 [profile.release]
 opt-level = 3

@@ -1,6 +1,7 @@
 use crate::audio::{
-    AudioViewMode, SpectrogramOptions, WavLoaded, decode_wav_dtmf, decode_wav_morse,
-    extract_wav_lsb, load_wav_data, render_spectrogram_from_loaded,
+    AudioViewMode, SpectrogramOptions, WavLoaded, build_transformed_wav, decode_wav_dtmf,
+    decode_wav_morse, extract_wav_lsb, inspect_audio_container, load_wav_data,
+    render_spectrogram_from_loaded, write_pcm_wav,
 };
 use crate::audio_digital::{FskResult, SstvMode, decode_wav_fsk, decode_wav_sstv};
 use crate::crypto_carve::{
@@ -8,9 +9,16 @@ use crate::crypto_carve::{
     format_hex_dump, scan_magic_signatures, try_zlib_decompress, xor_with_key,
 };
 use crate::ctf_image::{MultiFrameOp, PixelTraversal, PyMt19937, combine_all_frames};
+use crate::encoder::{
+    AudioEncodeMethod, ImageEncodeMethod, TextEncodeMethod, embed_image_lsb,
+    embed_png_metadata_chunk, embed_trailing_payload, embed_wav_lsb, encode_text_snow,
+    encode_text_steg_of_the_dump, encode_text_zero_width, generate_cover_image,
+    generate_dtmf_audio, generate_morse_audio, generate_spectrogram_text_audio,
+};
 use crate::engine::{
-    CombineOp, FileAudit, LsbConfig, PlaneMode, auto_scan_lsb, combine_images, extract_lsb_bytes,
-    extract_printable_runs, load_image_frames, load_image_frames_from_bytes, render_plane,
+    CombineOp, FileAudit, LsbConfig, PlaneMode, auto_scan_lsb, auto_scan_pit_raw, combine_images,
+    extract_lsb_bytes, extract_printable_runs, load_image_frames, load_image_frames_from_bytes,
+    render_plane,
 };
 use crate::exif_parser::format_exif_highlights;
 use crate::jpeg_dct::{JpegDctStats, decode_and_audit_jpeg_dct, extract_jsteg_ac_lsb};
@@ -19,13 +27,21 @@ use crate::png_forensics::{
     reorder_shuffled_idat_png, repair_png_ihdr,
 };
 use crate::ultimate_stego::{
-    crack_mt19937_lsb_seed, crack_mt19937_lsb_wordlist, crack_mt19937_xor_stream,
-    crack_mt19937_xor_stream_wordlist, detect_text_stego, extract_lsb_with_rng, extract_pvd_bytes,
-    scan_binary_entropy,
+    TextStegoHit, auto_scan_emd, auto_scan_pvd, crack_mt19937_lsb_seed,
+    crack_mt19937_lsb_wordlist, crack_mt19937_xor_stream, crack_mt19937_xor_stream_wordlist,
+    detect_printer_tracking_dots, detect_text_stego, extract_emd_bytes, extract_lsb_with_rng,
+    extract_pvd_bytes_with_opts, scan_binary_entropy,
 };
 use eframe::egui;
 use image::RgbaImage;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeneratorSection {
+    Image,
+    Text,
+    Audio,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -35,6 +51,7 @@ enum ActiveTab {
     Carver,
     Combiner,
     Spectrogram,
+    Generator,
 }
 
 pub struct StegSolveApp {
@@ -77,6 +94,7 @@ pub struct StegSolveApp {
     carver_source_label: String,
     carver_bytes: Vec<u8>,
     carver_hits: Vec<CarvedHit>,
+    carver_text_hits: Vec<TextStegoHit>,
     xor_top: Vec<XorCandidate>,
     multi_xor_top: Vec<XorCandidate>,
     custom_xor_key: String,
@@ -94,8 +112,31 @@ pub struct StegSolveApp {
 
     // Audio WAV stego & spectrogram state
     wav_path: Option<PathBuf>,
+    wav_base: Option<WavLoaded>,
     wav_loaded: Option<WavLoaded>,
+    wav_error: Option<String>,
+    wav_reverse: bool,
+    wav_speed: f32,
     spec_opts: SpectrogramOptions,
+
+    // Steganography Generator / Encode Studio state
+    gen_section: GeneratorSection,
+    gen_img_method: ImageEncodeMethod,
+    gen_img_secret: String,
+    gen_img_file_bytes: Option<Vec<u8>>,
+    gen_img_file_name: String,
+    gen_img_chunk_kw: String,
+    gen_img_seed: String,
+    gen_img_xor: String,
+    gen_img_append_null: bool,
+    gen_txt_method: TextEncodeMethod,
+    gen_txt_cover: String,
+    gen_txt_secret: String,
+    gen_txt_output: String,
+    gen_audio_method: AudioEncodeMethod,
+    gen_audio_secret: String,
+    gen_audio_reverse: bool,
+    gen_audio_lsb_bits: usize,
     wav_dtmf: String,
     wav_morse_raw: String,
     wav_morse_text: String,
@@ -145,6 +186,7 @@ impl StegSolveApp {
             carver_source_label: "None".to_string(),
             carver_bytes: Vec::new(),
             carver_hits: Vec::new(),
+            carver_text_hits: Vec::new(),
             xor_top: Vec::new(),
             multi_xor_top: Vec::new(),
             custom_xor_key: String::new(),
@@ -156,8 +198,29 @@ impl StegSolveApp {
             combine_op: CombineOp::Xor,
             multi_frame_op: MultiFrameOp::OrAll,
             wav_path: None,
+            wav_base: None,
             wav_loaded: None,
+            wav_error: None,
+            wav_reverse: false,
+            wav_speed: 1.0,
             spec_opts: SpectrogramOptions::default(),
+            gen_section: GeneratorSection::Image,
+            gen_img_method: ImageEncodeMethod::LsbTraversal,
+            gen_img_secret: "flag{custom_stego_secret}".to_string(),
+            gen_img_file_bytes: None,
+            gen_img_file_name: String::new(),
+            gen_img_chunk_kw: "Comment".to_string(),
+            gen_img_seed: String::new(),
+            gen_img_xor: String::new(),
+            gen_img_append_null: true,
+            gen_txt_method: TextEncodeMethod::ZeroWidth,
+            gen_txt_cover: "Just an ordinary readable cover message for testing.".to_string(),
+            gen_txt_secret: "flag{hidden_text}".to_string(),
+            gen_txt_output: String::new(),
+            gen_audio_method: AudioEncodeMethod::SpectrogramText,
+            gen_audio_secret: "CTF{AUDIO}".to_string(),
+            gen_audio_reverse: false,
+            gen_audio_lsb_bits: 1,
             wav_dtmf: String::new(),
             wav_morse_raw: String::new(),
             wav_morse_text: String::new(),
@@ -182,14 +245,28 @@ impl StegSolveApp {
     }
 
     fn open_any_file(&mut self, path: &Path) {
-        let is_wav = path
+        let ext = path
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("wav"))
-            .unwrap_or(false);
-        if is_wav {
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            "wav" | "mp3" | "ogg" | "flac" | "m4a" | "aac" | "aiff"
+        ) {
             self.load_wav(path);
             self.tab = ActiveTab::Spectrogram;
+        } else if matches!(ext.as_str(), "txt" | "md" | "log" | "csv" | "json" | "xml" | "html" | "bin") {
+            if let Ok(raw) = std::fs::read(path) {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                self.send_to_carver(&name, raw);
+                self.tab = ActiveTab::Carver;
+                self.status_msg = if let Some(first) = self.carver_text_hits.first() {
+                    format!("[{}] {}", first.kind, first.decoded)
+                } else {
+                    format!("Loaded {} into Carver & Text Stego analyzer", name)
+                };
+            }
         } else {
             self.load_primary_image(path);
         }
@@ -242,6 +319,11 @@ impl StegSolveApp {
                         );
                         return;
                     }
+                    if inspect_audio_container(path, &raw).1.is_some() {
+                        self.load_wav(path);
+                        self.tab = ActiveTab::Spectrogram;
+                        return;
+                    }
                 }
                 self.status_msg = err;
             }
@@ -264,45 +346,123 @@ impl StegSolveApp {
     }
 
     fn load_wav(&mut self, path: &Path) {
+        self.wav_path = Some(path.to_path_buf());
+        self.wav_error = None;
+        self.wav_loaded = None;
+        self.wav_base = None;
+        self.wav_reverse = false;
+        self.wav_speed = 1.0;
+        self.texture = None;
+        self.rendered_rgba = None;
         match load_wav_data(path) {
             Ok(wav) => {
-                let mut dtmf = decode_wav_dtmf(&wav.mono, wav.sample_rate);
-                if dtmf.is_empty() && wav.channels > 1 {
-                    let diff_dtmf = decode_wav_dtmf(&wav.diff_lr, wav.sample_rate);
-                    if !diff_dtmf.is_empty() {
-                        dtmf = format!("{diff_dtmf} (via L-R diff!)");
-                    }
+                self.wav_base = Some(wav.clone());
+                if wav.raw_int_samples.is_empty() {
+                    self.send_to_carver("Audio Raw File Bytes", wav.raw_bytes.clone());
                 }
-                self.wav_dtmf = dtmf;
-                let (mut m_raw, mut m_txt) = decode_wav_morse(&wav.mono, wav.sample_rate);
-                if m_txt.is_empty() && wav.channels > 1 {
-                    let (dr, dt) = decode_wav_morse(&wav.diff_lr, wav.sample_rate);
-                    if !dt.is_empty() {
-                        m_raw = dr;
-                        m_txt = format!("{dt} (via L-R diff!)");
-                    }
-                }
-                self.wav_morse_raw = m_raw;
-                self.wav_morse_text = m_txt;
-                self.wav_fsk = decode_wav_fsk(&wav.mono, wav.sample_rate);
-                if !wav.raw_int_samples.is_empty() {
-                    let lsb = extract_wav_lsb(
-                        &wav.raw_int_samples,
-                        self.wav_lsb_bits,
-                        true,
-                        None,
-                        32768,
-                    );
-                    self.wav_lsb_runs = extract_printable_runs(&lsb, 5).into_iter().take(20).collect();
-                    self.send_to_carver("WAV PCM LSB Bytes", lsb);
-                } else {
-                    self.wav_lsb_runs.clear();
-                }
-                self.wav_path = Some(path.to_path_buf());
-                self.wav_loaded = Some(wav);
-                self.rerender_spectrogram(None);
+                self.analyze_loaded_audio(wav, None);
             }
-            Err(err) => self.status_msg = err,
+            Err(err) => {
+                self.wav_dtmf.clear();
+                self.wav_morse_raw.clear();
+                self.wav_morse_text.clear();
+                self.wav_fsk = None;
+                self.wav_lsb_runs.clear();
+                if let Ok(raw) = std::fs::read(path) {
+                    self.send_to_carver("Unreadable Audio Raw Bytes", raw);
+                }
+                self.wav_error = Some(err.clone());
+                self.status_msg = err;
+            }
+        }
+    }
+
+    fn analyze_loaded_audio(&mut self, wav: WavLoaded, ctx: Option<&egui::Context>) {
+        let mut dtmf = decode_wav_dtmf(&wav.mono, wav.sample_rate);
+        if dtmf.is_empty() && wav.channels > 1 {
+            let diff_dtmf = decode_wav_dtmf(&wav.diff_lr, wav.sample_rate);
+            if !diff_dtmf.is_empty() {
+                dtmf = format!("{diff_dtmf} (via L-R diff!)");
+            }
+        }
+        self.wav_dtmf = dtmf;
+        let (mut m_raw, mut m_txt) = decode_wav_morse(&wav.mono, wav.sample_rate);
+        if m_txt.is_empty() && wav.channels > 1 {
+            let (dr, dt) = decode_wav_morse(&wav.diff_lr, wav.sample_rate);
+            if !dt.is_empty() {
+                m_raw = dr;
+                m_txt = format!("{dt} (via L-R diff!)");
+            }
+        }
+        self.wav_morse_raw = m_raw;
+        self.wav_morse_text = m_txt;
+        self.wav_fsk = decode_wav_fsk(&wav.mono, wav.sample_rate);
+        if !wav.raw_int_samples.is_empty() {
+            let lsb = extract_wav_lsb(
+                &wav.raw_int_samples,
+                self.wav_lsb_bits,
+                true,
+                None,
+                32768,
+            );
+            self.wav_lsb_runs = extract_printable_runs(&lsb, 5).into_iter().take(20).collect();
+            self.send_to_carver("WAV PCM LSB Bytes", lsb);
+        } else {
+            self.wav_lsb_runs.clear();
+        }
+        self.wav_loaded = Some(wav);
+        self.rerender_spectrogram(ctx);
+    }
+
+    fn apply_audio_transform(&mut self, ctx: &egui::Context) {
+        if let Some(base) = self.wav_base.clone() {
+            let transformed = build_transformed_wav(&base, self.wav_reverse, self.wav_speed);
+            self.analyze_loaded_audio(transformed, Some(ctx));
+        }
+    }
+
+    fn play_active_audio(&mut self) {
+        let Some(ref wav) = self.wav_loaded else {
+            return;
+        };
+        let preview_path = std::env::temp_dir().join("stegsolve_audio_preview.wav");
+        if let Err(e) = write_pcm_wav(wav, &preview_path) {
+            self.status_msg = e;
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let launch_res = {
+            let escaped = preview_path.to_string_lossy().replace('\'', "''");
+            let cmd = format!("(New-Object Media.SoundPlayer '{escaped}').PlaySync()");
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+                .spawn()
+        };
+        #[cfg(target_os = "macos")]
+        let launch_res = std::process::Command::new("afplay")
+            .arg(&preview_path)
+            .spawn();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let launch_res = std::process::Command::new("aplay")
+            .arg(&preview_path)
+            .spawn()
+            .or_else(|_| std::process::Command::new("paplay").arg(&preview_path).spawn());
+
+        match launch_res {
+            Ok(_) => {
+                self.status_msg = format!(
+                    "Playing {} ({:.2}x{})",
+                    wav.container_format,
+                    self.wav_speed,
+                    if self.wav_reverse { ", Reversed" } else { "" }
+                );
+            }
+            Err(e) => {
+                self.status_msg = format!(
+                    "Saved WAV to {} (auto-play failed: {e})",
+                    preview_path.display()
+                );
+            }
         }
     }
 
@@ -333,6 +493,7 @@ impl StegSolveApp {
     fn send_to_carver(&mut self, label: &str, bytes: Vec<u8>) {
         self.carver_source_label = format!("{label} ({} B)", bytes.len());
         self.carver_hits = scan_magic_signatures(&bytes);
+        self.carver_text_hits = detect_text_stego(&bytes);
         self.xor_top = bruteforce_single_byte_xor(&bytes, 5);
         self.multi_xor_top.clear();
         self.carver_hex = format_hex_dump(&bytes, 1024);
@@ -461,7 +622,10 @@ impl StegSolveApp {
                     3 => PixelTraversal::SpiralInward,
                     4 => PixelTraversal::HilbertCurve,
                     5 => PixelTraversal::PyRandomShuffle(seed),
-                    _ => PixelTraversal::SplitMixShuffle(seed),
+                    6 => PixelTraversal::SplitMixShuffle(seed),
+                    7 => PixelTraversal::RowStep2,
+                    8 => PixelTraversal::RowStep3,
+                    _ => PixelTraversal::RowStep4,
                 };
                 extract_lsb_bytes(frame, &self.lsb_cfg)
             };
@@ -685,8 +849,11 @@ impl eframe::App for StegSolveApp {
                 if ui.button("Open File...").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter(
-                            "Images & WAV",
-                            &["png", "bmp", "jpg", "jpeg", "gif", "webp", "tga", "wav"],
+                            "Images, Audio & Text",
+                            &[
+                                "png", "bmp", "jpg", "jpeg", "gif", "webp", "tga", "wav", "mp3",
+                                "ogg", "flac", "m4a", "aac", "aiff", "txt", "md", "log", "bin",
+                            ],
                         )
                         .pick_file()
                     {
@@ -715,7 +882,8 @@ impl eframe::App for StegSolveApp {
                 ui.selectable_value(&mut self.tab, ActiveTab::Extractor, "LSB & Traversal");
                 ui.selectable_value(&mut self.tab, ActiveTab::Carver, "Carver & XOR");
                 ui.selectable_value(&mut self.tab, ActiveTab::Combiner, "Combiner / GIF");
-                ui.selectable_value(&mut self.tab, ActiveTab::Spectrogram, "WAV Stego");
+                ui.selectable_value(&mut self.tab, ActiveTab::Spectrogram, "Audio / WAV");
+                ui.selectable_value(&mut self.tab, ActiveTab::Generator, "Encode / Studio");
 
                 ui.separator();
                 ui.checkbox(&mut self.fit_to_view, "Fit");
@@ -782,6 +950,7 @@ impl eframe::App for StegSolveApp {
                     });
 
                     let mut pending_carve_tail: Option<Vec<u8>> = None;
+                    let mut pending_thumb_open: Option<(usize, Vec<u8>)> = None;
                     if let Some(audit) = &self.audit {
                         ui.separator();
                         ui.heading("Forensics & Chi-Square PoV");
@@ -845,6 +1014,27 @@ impl eframe::App for StegSolveApp {
                                             egui::Color32::from_rgb(34, 197, 94),
                                             format!("{k}: {v}"),
                                         );
+                                    }
+                                }
+                            }
+                            if !jpg.embedded_thumbnails.is_empty() {
+                                let thumbs = jpg.embedded_thumbnails.clone();
+                                ui.separator();
+                                ui.strong(format!("Nested EXIF Thumbnails ({}):", thumbs.len()));
+                                for (idx, th) in thumbs.iter().enumerate() {
+                                    let dims = th
+                                        .dimensions
+                                        .map(|(w, h)| format!("{w}x{h}"))
+                                        .unwrap_or_else(|| "?".to_string());
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(245, 158, 11),
+                                        format!("Depth {} Thumbnail ({dims}, {} B)", th.depth, th.raw_bytes.len()),
+                                    );
+                                    for c in &th.com_comments {
+                                        ui.colored_label(egui::Color32::from_rgb(34, 197, 94), format!("  COM: {c}"));
+                                    }
+                                    if ui.button(format!("Inspect Thumbnail #{} (depth {})", idx + 1, th.depth)).clicked() {
+                                        pending_thumb_open = Some((th.depth, th.raw_bytes.clone()));
                                     }
                                 }
                             }
@@ -918,6 +1108,12 @@ impl eframe::App for StegSolveApp {
                     if let Some(raw_tail) = pending_carve_tail {
                         self.send_to_carver("Trailing EOF Bytes", raw_tail);
                         self.tab = ActiveTab::Carver;
+                    }
+                    if let Some((depth, raw_thumb)) = pending_thumb_open {
+                        let tmp = std::env::temp_dir().join(format!("stegsolve_thumb_d{depth}.jpg"));
+                        if std::fs::write(&tmp, &raw_thumb).is_ok() {
+                            self.load_primary_image(&tmp);
+                        }
                     }
 
                     if !self.auto_hits.is_empty() {
@@ -1209,6 +1405,9 @@ impl eframe::App for StegSolveApp {
                         "Hilbert Curve",
                         "Python random.shuffle (MT19937)",
                         "SplitMix64 PRNG Shuffle",
+                        "Row-Major Stride 2 (Every 2nd Pixel)",
+                        "Row-Major Stride 3 (Every 3rd Pixel)",
+                        "Row-Major Stride 4 (Every 4th Pixel)",
                     ];
                     egui::ComboBox::from_label("Traversal")
                         .selected_text(trav_names[self.traversal_preset])
@@ -1233,11 +1432,62 @@ impl eframe::App for StegSolveApp {
                         }
                         if ui.button("Extract PVD (Wu-Tsai)").clicked() {
                             if let Some(frame) = self.frames.get(self.frame_idx) {
-                                let bytes = extract_pvd_bytes(frame, 0, 65536);
-                                self.extracted_ascii = ascii_preview(&bytes[..bytes.len().min(4096)]);
-                                self.extracted_runs = extract_printable_runs(&bytes, 4).into_iter().take(40).collect();
-                                self.status_msg = format!("Extracted {} PVD bytes (R channel)", bytes.len());
-                                self.extracted_bytes = bytes;
+                                if let Some((label, bytes)) = auto_scan_pvd(frame).into_iter().next() {
+                                    self.extracted_ascii = ascii_preview(&bytes[..bytes.len().min(8192)]);
+                                    self.extracted_runs = extract_printable_runs(&bytes, 4).into_iter().take(40).collect();
+                                    self.status_msg = format!("PVD solved: {label} ({} B)", bytes.len());
+                                    self.extracted_bytes = bytes;
+                                } else {
+                                    let bytes = extract_pvd_bytes_with_opts(frame, 0, true, 65536);
+                                    self.extracted_ascii = ascii_preview(&bytes[..bytes.len().min(4096)]);
+                                    self.extracted_runs = extract_printable_runs(&bytes, 4).into_iter().take(40).collect();
+                                    self.status_msg = format!("Extracted {} PVD bytes (zig-zag, R ch)", bytes.len());
+                                    self.extracted_bytes = bytes;
+                                }
+                            }
+                        }
+                        if ui.button("Extract EMD").clicked() {
+                            if let Some(frame) = self.frames.get(self.frame_idx) {
+                                if let Some((label, bytes)) = auto_scan_emd(frame).into_iter().next() {
+                                    self.extracted_ascii = ascii_preview(&bytes[..bytes.len().min(8192)]);
+                                    self.extracted_runs = extract_printable_runs(&bytes, 4).into_iter().take(40).collect();
+                                    self.status_msg = format!("EMD solved: {label} ({} B)", bytes.len());
+                                    self.extracted_bytes = bytes;
+                                } else {
+                                    let bytes = extract_emd_bytes(frame, 0, 2, 3, true, 65536);
+                                    self.extracted_ascii = ascii_preview(&bytes[..bytes.len().min(4096)]);
+                                    self.extracted_runs = extract_printable_runs(&bytes, 4).into_iter().take(40).collect();
+                                    self.status_msg = format!("Extracted {} EMD bytes (n=2, 3-digit MSB, R ch)", bytes.len());
+                                    self.extracted_bytes = bytes;
+                                }
+                            }
+                        }
+                        if ui.button("Auto Detect PIT (Pixel Indicator)").clicked() {
+                            if let Some(frame) = self.frames.get(self.frame_idx) {
+                                let hits = auto_scan_pit_raw(frame);
+                                if let Some((label, bytes)) = hits.into_iter().next() {
+                                    self.extracted_ascii = ascii_preview(&bytes[..bytes.len().min(8192)]);
+                                    self.extracted_runs = extract_printable_runs(&bytes, 4).into_iter().take(40).collect();
+                                    self.status_msg = format!("PIT solved: {label} ({} B)", bytes.len());
+                                    self.extracted_bytes = bytes;
+                                } else {
+                                    self.status_msg = "No Pixel Indicator Technique (PIT) payload detected".to_string();
+                                }
+                            }
+                        }
+                        if ui.button("Detect Printer Dots (MIC)").clicked() {
+                            if let Some(frame) = self.frames.get(self.frame_idx) {
+                                if let Some(mic) = detect_printer_tracking_dots(frame) {
+                                    self.extracted_ascii = mic.formatted.clone();
+                                    self.extracted_runs = vec![
+                                        mic.formatted.clone(),
+                                        format!("Time: {:02}:{:02}, Date: {:02}/{:02}/{:04}, Serial: {}", mic.hour, mic.minute, mic.day, mic.month, mic.year, mic.serial),
+                                    ];
+                                    self.status_msg = format!("MIC decoded: {}", mic.formatted);
+                                    self.extracted_bytes = mic.formatted.into_bytes();
+                                } else {
+                                    self.status_msg = "No 15x8 Xerox MIC yellow tracking dots detected".to_string();
+                                }
                             }
                         }
                     });
@@ -1336,6 +1586,17 @@ impl eframe::App for StegSolveApp {
                     }
 
                     ui.separator();
+                    if !self.carver_text_hits.is_empty() {
+                        ui.strong(format!("Text / Unicode Stego Decoded ({}):", self.carver_text_hits.len()));
+                        for th in &self.carver_text_hits {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(34, 197, 94),
+                                format!("[{}] ({})", th.kind, th.mapping),
+                            );
+                            ui.monospace(&th.decoded);
+                        }
+                        ui.separator();
+                    }
                     ui.strong(format!("Magic Signatures / Flags Found ({}):", self.carver_hits.len()));
                     let hits_clone = self.carver_hits.clone();
                     for hit in hits_clone.iter().take(12) {
@@ -1521,13 +1782,28 @@ impl eframe::App for StegSolveApp {
                     }
                 }
                 ActiveTab::Spectrogram => {
-                    ui.heading("WAV Stego & Spectrogram");
-                    if ui.button("Load WAV File...").clicked() {
+                    ui.heading("Audio / WAV Stego & Spectrogram");
+                    if ui.button("Load Audio File (WAV/MP3/OGG/FLAC)...").clicked() {
                         if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("WAV Audio", &["wav"])
+                            .add_filter(
+                                "Audio Files",
+                                &["wav", "mp3", "ogg", "flac", "m4a", "aac", "aiff"],
+                            )
                             .pick_file()
                         {
                             self.load_wav(&p);
+                        }
+                    }
+
+                    if let Some(ref err) = self.wav_error {
+                        ui.separator();
+                        ui.colored_label(
+                            egui::Color32::from_rgb(239, 68, 68),
+                            format!("Audio Load Failed: {err}"),
+                        );
+                        ui.label("Raw file bytes were sent to Carver & XOR tab for magic/signature inspection.");
+                        if ui.button("Open Raw Bytes in Carver ->").clicked() {
+                            self.tab = ActiveTab::Carver;
                         }
                     }
 
@@ -1573,7 +1849,77 @@ impl eframe::App for StegSolveApp {
                         self.rerender_spectrogram(Some(ctx));
                     }
 
-                    if self.wav_loaded.is_some() {
+                    if let Some(ref wav) = self.wav_loaded.clone() {
+                        let dur_s = wav.mono.len() as f32 / wav.sample_rate.max(1) as f32;
+                        ui.separator();
+                        ui.strong("Container & Audio Info:");
+                        ui.monospace(format!(
+                            "{} | {} Hz | {} ch | {:.2}s",
+                            wav.container_format, wav.sample_rate, wav.channels, dur_s
+                        ));
+                        for note in &wav.raw_findings {
+                            ui.colored_label(egui::Color32::from_rgb(245, 158, 11), note);
+                        }
+
+                        ui.separator();
+                        ui.strong("Playback, Reverse & Speed Forensics:");
+                        let mut apply_tf = false;
+                        if ui.checkbox(&mut self.wav_reverse, "Reverse Audio").changed() {
+                            apply_tf = true;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Speed:");
+                            for spd in [0.35_f32, 0.5, 0.75, 1.0, 1.5, 2.0] {
+                                if ui
+                                    .selectable_label(
+                                        (self.wav_speed - spd).abs() < 0.02,
+                                        format!("{spd:.2}x"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.wav_speed = spd;
+                                    apply_tf = true;
+                                }
+                            }
+                        });
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.wav_speed, 0.2_f32..=2.5_f32)
+                                    .text("Rate/Pitch"),
+                            )
+                            .drag_stopped()
+                        {
+                            apply_tf = true;
+                        }
+                        if apply_tf {
+                            self.apply_audio_transform(ctx);
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Play Audio").clicked() {
+                                self.play_active_audio();
+                            }
+                            if ui.button("Apply Transform").clicked() {
+                                self.apply_audio_transform(ctx);
+                            }
+                            if ui.button("Export WAV...").clicked() {
+                                if let Some(ref cur) = self.wav_loaded {
+                                    if let Some(p) = rfd::FileDialog::new()
+                                        .add_filter("WAV Audio", &["wav"])
+                                        .set_file_name("transformed_audio.wav")
+                                        .save_file()
+                                    {
+                                        match write_pcm_wav(cur, &p) {
+                                            Ok(_) => {
+                                                self.status_msg =
+                                                    format!("Saved WAV to {}", p.display())
+                                            }
+                                            Err(e) => self.status_msg = e,
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
                         ui.separator();
                         ui.strong("Automated Audio Decoders:");
                         ui.label(format!(
@@ -1620,8 +1966,8 @@ impl eframe::App for StegSolveApp {
                                     }
                                 });
                             if ui.button("Decode SSTV").clicked() {
-                                if let Some(ref wav) = self.wav_loaded {
-                                    match decode_wav_sstv(&wav.mono, wav.sample_rate, self.sstv_mode) {
+                                if let Some(ref cur) = self.wav_loaded {
+                                    match decode_wav_sstv(&cur.mono, cur.sample_rate, self.sstv_mode) {
                                         Ok((img, used)) => {
                                             let msg = format!(
                                                 "Decoded SSTV ({}, {}x{})",
@@ -1640,34 +1986,409 @@ impl eframe::App for StegSolveApp {
                         });
 
                         ui.separator();
-                        ui.strong("WAV PCM LSB Extractor:");
-                        ui.horizontal(|ui| {
-                            ui.label("LSBs/sample:");
-                            for bits in [1usize, 2, 4] {
-                                if ui.selectable_label(self.wav_lsb_bits == bits, format!("{bits}")).clicked() {
-                                    self.wav_lsb_bits = bits;
-                                    if let Some(ref wav) = self.wav_loaded {
-                                        let lsb = extract_wav_lsb(
-                                            &wav.raw_int_samples,
-                                            bits,
-                                            true,
-                                            None,
-                                            32768,
-                                        );
-                                        self.wav_lsb_runs = extract_printable_runs(&lsb, 5)
-                                            .into_iter()
-                                            .take(20)
-                                            .collect();
-                                        self.send_to_carver("WAV PCM LSB Bytes", lsb);
+                        ui.strong("Audio PCM LSB Extractor:");
+                        if wav.raw_int_samples.is_empty() {
+                            ui.label("No raw uncompressed integer PCM samples (lossy or transformed stream).");
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.label("LSBs/sample:");
+                                for bits in [1usize, 2, 4] {
+                                    if ui
+                                        .selectable_label(self.wav_lsb_bits == bits, format!("{bits}"))
+                                        .clicked()
+                                    {
+                                        self.wav_lsb_bits = bits;
+                                        if let Some(ref cur) = self.wav_loaded {
+                                            let lsb = extract_wav_lsb(
+                                                &cur.raw_int_samples,
+                                                bits,
+                                                true,
+                                                None,
+                                                32768,
+                                            );
+                                            self.wav_lsb_runs = extract_printable_runs(&lsb, 5)
+                                                .into_iter()
+                                                .take(20)
+                                                .collect();
+                                            self.send_to_carver("WAV PCM LSB Bytes", lsb);
+                                        }
                                     }
                                 }
+                            });
+                            for r in &self.wav_lsb_runs {
+                                ui.monospace(r);
                             }
-                        });
-                        for r in &self.wav_lsb_runs {
-                            ui.monospace(r);
                         }
-                        if ui.button("Inspect WAV LSB in Carver/XOR ->").clicked() {
+                        if ui.button("Inspect Audio / LSB Bytes in Carver ->").clicked() {
                             self.tab = ActiveTab::Carver;
+                        }
+                    }
+                }
+                ActiveTab::Generator => {
+                    ui.heading("Steganography Generator Studio");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.gen_section, GeneratorSection::Image, "Image");
+                        ui.selectable_value(&mut self.gen_section, GeneratorSection::Text, "Text");
+                        ui.selectable_value(&mut self.gen_section, GeneratorSection::Audio, "Audio / WAV");
+                    });
+                    ui.separator();
+
+                    match self.gen_section {
+                        GeneratorSection::Image => {
+                            egui::ComboBox::from_id_salt("gen_img_method")
+                                .selected_text(self.gen_img_method.label())
+                                .show_ui(ui, |ui| {
+                                    for m in ImageEncodeMethod::ALL {
+                                        ui.selectable_value(&mut self.gen_img_method, m, m.label());
+                                    }
+                                });
+
+                            ui.label("Secret Text (or load binary file below):");
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.gen_img_secret)
+                                    .desired_rows(3)
+                                    .code_editor(),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.button("Attach File Payload...").clicked() {
+                                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                                        if let Ok(bytes) = std::fs::read(&p) {
+                                            self.gen_img_file_name = format!(
+                                                "{} ({} B)",
+                                                p.file_name().unwrap_or_default().to_string_lossy(),
+                                                bytes.len()
+                                            );
+                                            self.gen_img_file_bytes = Some(bytes);
+                                        }
+                                    }
+                                }
+                                if self.gen_img_file_bytes.is_some() && ui.button("Clear File").clicked() {
+                                    self.gen_img_file_bytes = None;
+                                    self.gen_img_file_name.clear();
+                                }
+                            });
+                            if !self.gen_img_file_name.is_empty() {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(34, 197, 94),
+                                    format!("Using binary file: {}", self.gen_img_file_name),
+                                );
+                            }
+
+                            match self.gen_img_method {
+                                ImageEncodeMethod::LsbTraversal | ImageEncodeMethod::LsbPrngSeed => {
+                                    ui.checkbox(
+                                        &mut self.gen_img_append_null,
+                                        "Append null terminator (recommended for text)",
+                                    );
+                                    if self.gen_img_method == ImageEncodeMethod::LsbPrngSeed {
+                                        ui.horizontal(|ui| {
+                                            ui.label("MT19937 Seed:");
+                                            ui.text_edit_singleline(&mut self.gen_img_seed);
+                                        });
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label("Optional XOR byte (hex e.g. 0x42):");
+                                        ui.text_edit_singleline(&mut self.gen_img_xor);
+                                    });
+                                    ui.label("Uses channel masks & traversal currently configured in 'LSB & Traversal'.");
+                                }
+                                ImageEncodeMethod::PngTextChunk | ImageEncodeMethod::PngZtxtChunk => {
+                                    ui.horizontal(|ui| {
+                                        ui.label("PNG Keyword:");
+                                        ui.text_edit_singleline(&mut self.gen_img_chunk_kw);
+                                    });
+                                }
+                                ImageEncodeMethod::TrailingEof => {
+                                    ui.label("Appends payload cleanly right after IEND/EOI marker.");
+                                }
+                            }
+
+                            let payload_bytes: Vec<u8> = self
+                                .gen_img_file_bytes
+                                .clone()
+                                .unwrap_or_else(|| self.gen_img_secret.as_bytes().to_vec());
+                            let cover_img = self
+                                .frames
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| generate_cover_image(512, 512));
+                            let existing_raw = self.audit.as_ref().map(|a| a.raw_bytes.as_slice());
+
+                            let parse_xor = |s: &str| -> Option<u8> {
+                                let t = s.trim();
+                                if t.is_empty() {
+                                    return None;
+                                }
+                                let stripped = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+                                u8::from_str_radix(stripped, 16)
+                                    .ok()
+                                    .or_else(|| t.parse::<u8>().ok())
+                            };
+
+                            ui.separator();
+                            let mut do_img_action: Option<bool> = None; // Some(true)=load, Some(false)=save
+                            ui.horizontal(|ui| {
+                                if ui.button("Generate & Load in Viewer").clicked() {
+                                    do_img_action = Some(true);
+                                }
+                                if ui.button("Save Stego Image...").clicked() {
+                                    do_img_action = Some(false);
+                                }
+                            });
+                            if let Some(load_into_viewer) = do_img_action {
+                                let res: Result<(RgbaImage, Option<Vec<u8>>), String> = match self.gen_img_method {
+                                    ImageEncodeMethod::LsbTraversal => embed_image_lsb(
+                                        &cover_img,
+                                        &payload_bytes,
+                                        &self.lsb_cfg,
+                                        None,
+                                        parse_xor(&self.gen_img_xor),
+                                        self.gen_img_append_null && self.gen_img_file_bytes.is_none(),
+                                    )
+                                    .map(|img| (img, None)),
+                                    ImageEncodeMethod::LsbPrngSeed => {
+                                        let seed = if self.gen_img_seed.trim().is_empty() {
+                                            "1337"
+                                        } else {
+                                            self.gen_img_seed.trim()
+                                        };
+                                        embed_image_lsb(
+                                            &cover_img,
+                                            &payload_bytes,
+                                            &self.lsb_cfg,
+                                            Some(seed),
+                                            parse_xor(&self.gen_img_xor),
+                                            self.gen_img_append_null && self.gen_img_file_bytes.is_none(),
+                                        )
+                                        .map(|img| (img, None))
+                                    }
+                                    ImageEncodeMethod::PngTextChunk | ImageEncodeMethod::PngZtxtChunk => {
+                                        let z = self.gen_img_method == ImageEncodeMethod::PngZtxtChunk;
+                                        embed_png_metadata_chunk(
+                                            &cover_img,
+                                            existing_raw,
+                                            &self.gen_img_chunk_kw,
+                                            &String::from_utf8_lossy(&payload_bytes),
+                                            z,
+                                        )
+                                        .map(|raw| (cover_img.clone(), Some(raw)))
+                                    }
+                                    ImageEncodeMethod::TrailingEof => embed_trailing_payload(
+                                        &cover_img,
+                                        existing_raw,
+                                        &payload_bytes,
+                                    )
+                                    .map(|raw| (cover_img.clone(), Some(raw))),
+                                };
+                                match res {
+                                    Ok((img, raw_opt)) => {
+                                        if load_into_viewer {
+                                            if let Some(raw) = raw_opt {
+                                                let tmp = std::env::temp_dir().join("stegsolve_generated.png");
+                                                if std::fs::write(&tmp, &raw).is_ok() {
+                                                    self.load_primary_image(&tmp);
+                                                }
+                                            } else {
+                                                let tmp = std::env::temp_dir().join("stegsolve_generated_lsb.png");
+                                                if img.save(&tmp).is_ok() {
+                                                    self.load_primary_image(&tmp);
+                                                }
+                                            }
+                                            self.status_msg = format!(
+                                                "Generated {} ({} B embedded) -> loaded for inspection!",
+                                                self.gen_img_method.label(),
+                                                payload_bytes.len()
+                                            );
+                                        } else if let Some(p) = rfd::FileDialog::new()
+                                            .add_filter("PNG Image", &["png"])
+                                            .set_file_name("stego_output.png")
+                                            .save_file()
+                                        {
+                                            let save_res = if let Some(raw) = raw_opt {
+                                                std::fs::write(&p, raw).map_err(|e| e.to_string())
+                                            } else {
+                                                img.save(&p).map_err(|e| e.to_string())
+                                            };
+                                            match save_res {
+                                                Ok(_) => self.status_msg = format!("Saved stego image to {}", p.display()),
+                                                Err(e) => self.status_msg = format!("Save failed: {e}"),
+                                            }
+                                        }
+                                    }
+                                    Err(e) => self.status_msg = format!("Encode failed: {e}"),
+                                }
+                            }
+                        }
+                        GeneratorSection::Text => {
+                            egui::ComboBox::from_id_salt("gen_txt_method")
+                                .selected_text(self.gen_txt_method.label())
+                                .show_ui(ui, |ui| {
+                                    for m in TextEncodeMethod::ALL {
+                                        ui.selectable_value(&mut self.gen_txt_method, m, m.label());
+                                    }
+                                });
+                            ui.label("Cover Text:");
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.gen_txt_cover)
+                                    .desired_rows(3),
+                            );
+                            ui.label("Secret Message:");
+                            ui.text_edit_singleline(&mut self.gen_txt_secret);
+
+                            ui.horizontal(|ui| {
+                                if ui.button("Generate Stego Text").clicked() {
+                                    match self.gen_txt_method {
+                                        TextEncodeMethod::ZeroWidth => {
+                                            self.gen_txt_output = encode_text_zero_width(
+                                                &self.gen_txt_cover,
+                                                &self.gen_txt_secret,
+                                            );
+                                            self.status_msg = "Generated Zero-Width Unicode text stego!".into();
+                                        }
+                                        TextEncodeMethod::SnowWhitespace => {
+                                            self.gen_txt_output = encode_text_snow(
+                                                &self.gen_txt_cover,
+                                                &self.gen_txt_secret,
+                                            );
+                                            self.status_msg = "Generated SNOW trailing whitespace text stego!".into();
+                                        }
+                                        TextEncodeMethod::StegOfTheDump => {
+                                            let cover_opt = if self.gen_txt_cover.trim().len() >= 100 {
+                                                Some(self.gen_txt_cover.as_str())
+                                            } else {
+                                                None
+                                            };
+                                            match encode_text_steg_of_the_dump(&self.gen_txt_secret, cover_opt) {
+                                                Ok(out) => {
+                                                    self.gen_txt_output = out;
+                                                    self.status_msg = "Generated Steg-of-the-Dump homoglyph text!".into();
+                                                }
+                                                Err(e) => self.status_msg = e,
+                                            }
+                                        }
+                                    }
+                                }
+                                if !self.gen_txt_output.is_empty() && ui.button("Verify in Carver ->").clicked() {
+                                    let b = self.gen_txt_output.as_bytes().to_vec();
+                                    self.send_to_carver("Generated Text Stego", b);
+                                    self.tab = ActiveTab::Carver;
+                                }
+                            });
+
+                            if !self.gen_txt_output.is_empty() {
+                                ui.separator();
+                                ui.strong(format!("Generated Output ({} bytes):", self.gen_txt_output.len()));
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.gen_txt_output.as_str())
+                                        .desired_rows(4),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui.button("Copy Output").clicked() {
+                                        ctx.copy_text(self.gen_txt_output.clone());
+                                        self.status_msg = "Copied generated stego text to clipboard!".into();
+                                    }
+                                    if ui.button("Save .txt...").clicked() {
+                                        if let Some(p) = rfd::FileDialog::new()
+                                            .add_filter("Text File", &["txt"])
+                                            .set_file_name("stego_text.txt")
+                                            .save_file()
+                                        {
+                                            if let Err(e) = std::fs::write(&p, self.gen_txt_output.as_bytes()) {
+                                                self.status_msg = format!("Save failed: {e}");
+                                            } else {
+                                                self.status_msg = format!("Saved {}", p.display());
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        GeneratorSection::Audio => {
+                            egui::ComboBox::from_id_salt("gen_audio_method")
+                                .selected_text(self.gen_audio_method.label())
+                                .show_ui(ui, |ui| {
+                                    for m in AudioEncodeMethod::ALL {
+                                        ui.selectable_value(&mut self.gen_audio_method, m, m.label());
+                                    }
+                                });
+                            ui.label("Secret / Payload Text:");
+                            ui.text_edit_singleline(&mut self.gen_audio_secret);
+                            if self.gen_audio_method == AudioEncodeMethod::SpectrogramText {
+                                ui.checkbox(
+                                    &mut self.gen_audio_reverse,
+                                    "Reverse audio in time (decode via Reverse Audio!)",
+                                );
+                            }
+                            if self.gen_audio_method == AudioEncodeMethod::WavPcmLsb {
+                                ui.horizontal(|ui| {
+                                    ui.label("LSBs/sample:");
+                                    for b in [1usize, 2, 4] {
+                                        ui.selectable_value(&mut self.gen_audio_lsb_bits, b, format!("{b}"));
+                                    }
+                                });
+                            }
+
+                            let mut do_audio_action: Option<bool> = None;
+                            ui.horizontal(|ui| {
+                                if ui.button("Generate & Open in Audio Tab").clicked() {
+                                    do_audio_action = Some(true);
+                                }
+                                if ui.button("Save WAV...").clicked() {
+                                    do_audio_action = Some(false);
+                                }
+                            });
+                            if let Some(open_tab) = do_audio_action {
+                                let res = match self.gen_audio_method {
+                                    AudioEncodeMethod::SpectrogramText => Ok(generate_spectrogram_text_audio(
+                                        &self.gen_audio_secret,
+                                        44100,
+                                        self.gen_audio_reverse,
+                                    )),
+                                    AudioEncodeMethod::MorseTone => Ok(generate_morse_audio(
+                                        &self.gen_audio_secret,
+                                        800.0,
+                                        60,
+                                        16000,
+                                    )),
+                                    AudioEncodeMethod::DtmfTones => Ok(generate_dtmf_audio(
+                                        &self.gen_audio_secret,
+                                        110,
+                                        70,
+                                        16000,
+                                    )),
+                                    AudioEncodeMethod::WavPcmLsb => embed_wav_lsb(
+                                        self.wav_loaded.as_ref(),
+                                        self.gen_audio_secret.as_bytes(),
+                                        self.gen_audio_lsb_bits,
+                                    ),
+                                };
+                                match res {
+                                    Ok(wav) => {
+                                        if open_tab {
+                                            self.wav_error = None;
+                                            self.wav_reverse = false;
+                                            self.wav_speed = 1.0;
+                                            self.wav_base = Some(wav.clone());
+                                            self.analyze_loaded_audio(wav, Some(ctx));
+                                            self.tab = ActiveTab::Spectrogram;
+                                            self.status_msg = format!(
+                                                "Generated {} -> opened in Audio/WAV tab!",
+                                                self.gen_audio_method.label()
+                                            );
+                                        } else if let Some(p) = rfd::FileDialog::new()
+                                            .add_filter("WAV Audio", &["wav"])
+                                            .set_file_name("stego_audio.wav")
+                                            .save_file()
+                                        {
+                                            match write_pcm_wav(&wav, &p) {
+                                                Ok(_) => self.status_msg = format!("Saved WAV to {}", p.display()),
+                                                Err(e) => self.status_msg = e,
+                                            }
+                                        }
+                                    }
+                                    Err(e) => self.status_msg = e,
+                                }
+                            }
                         }
                     }
                 }
@@ -1709,7 +2430,13 @@ impl eframe::App for StegSolveApp {
                 });
             } else {
                 ui.centered_and_justified(|ui| {
-                    ui.heading("Drag & drop an image, corrupted PNG, or WAV audio file here");
+                    if self.tab == ActiveTab::Spectrogram {
+                        if let Some(ref err) = self.wav_error {
+                            ui.colored_label(egui::Color32::from_rgb(239, 68, 68), err);
+                            return;
+                        }
+                    }
+                    ui.heading("Drag & drop an image, corrupted PNG, text, or WAV/MP3/OGG audio file here");
                 });
             }
         });

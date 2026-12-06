@@ -2,6 +2,7 @@ mod audio;
 mod audio_digital;
 mod crypto_carve;
 mod ctf_image;
+mod encoder;
 mod engine;
 mod exif_parser;
 mod gui;
@@ -12,7 +13,7 @@ mod ultimate_stego;
 
 use audio::{
     AudioViewMode, SpectrogramOptions, decode_wav_dtmf, decode_wav_morse, extract_wav_lsb,
-    generate_wav_spectrogram_with_opts, load_wav_data,
+    generate_wav_spectrogram_with_opts, load_wav_data, write_pcm_wav,
 };
 use audio_digital::{SstvMode, decode_wav_fsk, decode_wav_sstv};
 use clap::{Parser, Subcommand};
@@ -21,6 +22,12 @@ use crypto_carve::{
     scan_magic_signatures,
 };
 use ctf_image::{MultiFrameOp, PixelTraversal, PyMt19937, combine_all_frames};
+use encoder::{
+    embed_image_lsb, embed_png_metadata_chunk, embed_trailing_payload, embed_wav_lsb,
+    encode_text_snow, encode_text_steg_of_the_dump, encode_text_zero_width,
+    generate_cover_image, generate_dtmf_audio, generate_morse_audio,
+    generate_spectrogram_text_audio,
+};
 use engine::{
     CombineOp, LsbConfig, PlaneMode, auto_scan_lsb, combine_images, extract_lsb_bytes,
     extract_printable_runs, load_image_frames, render_plane,
@@ -34,9 +41,10 @@ use png_forensics::{
 use rayon::prelude::*;
 use std::path::PathBuf;
 use ultimate_stego::{
-    crack_mt19937_lsb_seed, crack_mt19937_lsb_wordlist, crack_mt19937_xor_stream,
-    crack_mt19937_xor_stream_wordlist, detect_text_stego, extract_lsb_with_rng, extract_pvd_bytes,
-    scan_binary_entropy,
+    auto_scan_emd, auto_scan_pvd, crack_mt19937_lsb_seed, crack_mt19937_lsb_wordlist,
+    crack_mt19937_xor_stream, crack_mt19937_xor_stream_wordlist, detect_printer_tracking_dots,
+    detect_text_stego, extract_emd_bytes, extract_lsb_with_rng, extract_pvd_bytes_with_opts,
+    render_yellow_dots_heatmap, scan_binary_entropy,
 };
 
 #[derive(Parser)]
@@ -161,10 +169,39 @@ enum Commands {
         file: PathBuf,
         #[arg(long, default_value_t = 0)]
         channel: usize,
+        /// Force Wu-Tsai zig-zag row order (odd rows right-to-left); when omitted, auto-detects zig-zag vs raster
+        #[arg(long)]
+        zigzag: bool,
         #[arg(long, default_value_t = 65536)]
         max_bytes: usize,
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Extract Exploiting Modification Direction (EMD) hidden bytes across consecutive horizontal pixel groups
+    Emd {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        channel: usize,
+        /// Number of consecutive horizontal pixels per group (base = 2*n + 1; default 2 -> base 5)
+        #[arg(long, default_value_t = 2)]
+        group_size: usize,
+        /// Base-M digits per character (3 for 7-bit ASCII in base 5, 4 for full bytes; 0 = auto-detect)
+        #[arg(long, default_value_t = 0)]
+        digits_per_char: usize,
+        /// Decode base-M digits in LSB-first order instead of MSB-first
+        #[arg(long)]
+        lsb_first: bool,
+        #[arg(long, default_value_t = 65536)]
+        max_bytes: usize,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Detect & decode Xerox DocuColor 15x8 yellow printer tracking dots (Machine Identification Code)
+    PrinterDots {
+        file: PathBuf,
+        /// Optional output PNG path for amplified yellow-dot visualization
+        #[arg(long)]
+        out_vis: Option<PathBuf>,
     },
     /// Sliding-window Shannon entropy anomaly scanner for encrypted/compressed blocks
     Entropy {
@@ -265,6 +302,63 @@ enum Commands {
         #[arg(long)]
         wordlist: PathBuf,
         #[arg(long, default_value = "steghide_extracted.bin")]
+        out: PathBuf,
+    },
+    /// Generate image steganography (LSB, Python PRNG shuffle, PNG tEXt/zTXt chunk, or trailing bytes after EOF)
+    EncodeImage {
+        /// Secret text message (or use --secret-file)
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(long)]
+        secret_file: Option<PathBuf>,
+        /// Optional cover image; omits to generate a 512x512 gradient PNG
+        #[arg(long)]
+        cover: Option<PathBuf>,
+        /// Method: lsb | text | ztxt | eof
+        #[arg(long, default_value = "lsb")]
+        method: String,
+        #[arg(long, default_value = "r0,g0,b0")]
+        bits: String,
+        #[arg(long, default_value = "rgb")]
+        order: String,
+        #[arg(long)]
+        seed: Option<String>,
+        #[arg(long)]
+        xor: Option<String>,
+        #[arg(long, default_value = "Secret")]
+        keyword: String,
+        #[arg(long, default_value = "stego_out.png")]
+        out: PathBuf,
+    },
+    /// Generate invisible text steganography (zero-width Unicode, SNOW whitespace, or Steg-of-the-Dump homoglyphs)
+    EncodeText {
+        /// Secret text message
+        #[arg(long)]
+        secret: String,
+        /// Optional cover text (uses default text if omitted)
+        #[arg(long)]
+        cover: Option<String>,
+        /// Method: zw | snow | homoglyph
+        #[arg(long, default_value = "zw")]
+        method: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Generate WAV audio steganography (spectrogram painting, Morse, DTMF, or 16-bit PCM LSB)
+    EncodeAudio {
+        /// Payload text or digits
+        #[arg(long)]
+        secret: String,
+        /// Method: spec | morse | dtmf | lsb
+        #[arg(long, default_value = "spec")]
+        method: String,
+        #[arg(long)]
+        cover: Option<PathBuf>,
+        #[arg(long)]
+        reverse: bool,
+        #[arg(long, default_value_t = 1)]
+        lsb_bits: usize,
+        #[arg(long, default_value = "stego_audio.wav")]
         out: PathBuf,
     },
 }
@@ -433,6 +527,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if png.apng_frames_count > 0 {
                     println!("APNG fcTL frames detected: {}", png.apng_frames_count);
+                    for cand in &png.apng_delay_candidates {
+                        println!("  [APNG Delay] {cand}");
+                    }
                 }
                 for note in &png.text_notes {
                     println!("  [PNG Metadata] {note}");
@@ -444,6 +541,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if let Some((lat, lon)) = ex.gps_decimal {
                         println!("  [GPS] Coordinates: {lat:.6}, {lon:.6}");
+                    }
+                }
+            }
+
+            if let Ok((frames, _)) = load_image_frames(&file) {
+                if let Some(frame0) = frames.first() {
+                    if let Some(mic) = detect_printer_tracking_dots(frame0) {
+                        println!(
+                            "[Printer Tracking Dots (MIC)] {} (grid @({}, {}) step={}x{})",
+                            mic.formatted, mic.origin_x, mic.origin_y, mic.step_x, mic.step_y
+                        );
                     }
                 }
             }
@@ -479,6 +587,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if let Some((lat, lon)) = ex.gps_decimal {
                         println!("  [GPS] Coordinates: {lat:.6}, {lon:.6}");
+                    }
+                }
+                for th in &jpg.embedded_thumbnails {
+                    let dims = th
+                        .dimensions
+                        .map(|(w, h)| format!("{w}x{h}"))
+                        .unwrap_or_else(|| "?".into());
+                    println!(
+                        "  [Embedded EXIF Thumbnail depth={} @0x{:X}] {dims} ({} B)",
+                        th.depth,
+                        th.offset_in_parent,
+                        th.raw_bytes.len()
+                    );
+                    for c in &th.com_comments {
+                        println!("    [COM] {c}");
+                    }
+                    for n in &th.exif_notes {
+                        println!("    [EXIF] {n}");
                     }
                 }
                 if let Ok(raw_jpg) = std::fs::read(&file) {
@@ -723,11 +849,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(Commands::Pvd {
             file,
             channel,
+            zigzag,
             max_bytes,
             out,
         }) => {
             let (frames, _) = load_image_frames(&file)?;
-            let bytes = extract_pvd_bytes(&frames[0], channel, max_bytes);
+            let bytes = if !zigzag && channel == 0 {
+                if let Some((label, hit_bytes)) = auto_scan_pvd(&frames[0]).into_iter().next() {
+                    println!("[AUTO-DETECTED] {label}");
+                    hit_bytes.into_iter().take(max_bytes).collect()
+                } else {
+                    extract_pvd_bytes_with_opts(&frames[0], channel, false, max_bytes)
+                }
+            } else {
+                extract_pvd_bytes_with_opts(&frames[0], channel, zigzag, max_bytes)
+            };
             if let Some(p) = out {
                 std::fs::write(&p, &bytes)?;
                 println!("Saved {} PVD bytes to {}", bytes.len(), p.display());
@@ -737,6 +873,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             for hit in scan_magic_signatures(&bytes).into_iter().take(10) {
                 println!("[PVD CARVE {}] {}: {}", hit.kind, hit.details, hit.preview);
+            }
+        }
+        Some(Commands::Emd {
+            file,
+            channel,
+            group_size,
+            digits_per_char,
+            lsb_first,
+            max_bytes,
+            out,
+        }) => {
+            let (frames, _) = load_image_frames(&file)?;
+            let bytes = if digits_per_char == 0 {
+                if let Some((label, hit_bytes)) = auto_scan_emd(&frames[0]).into_iter().next() {
+                    println!("[AUTO-DETECTED] {label}");
+                    hit_bytes.into_iter().take(max_bytes).collect()
+                } else {
+                    extract_emd_bytes(&frames[0], channel, group_size, 3, !lsb_first, max_bytes)
+                }
+            } else {
+                extract_emd_bytes(
+                    &frames[0],
+                    channel,
+                    group_size,
+                    digits_per_char,
+                    !lsb_first,
+                    max_bytes,
+                )
+            };
+            if let Some(p) = out {
+                std::fs::write(&p, &bytes)?;
+                println!("Saved {} EMD bytes to {}", bytes.len(), p.display());
+            }
+            for run in extract_printable_runs(&bytes, 4).into_iter().take(20) {
+                println!("{run}");
+            }
+            for hit in scan_magic_signatures(&bytes).into_iter().take(10) {
+                println!("[EMD CARVE {}] {}: {}", hit.kind, hit.details, hit.preview);
+            }
+        }
+        Some(Commands::PrinterDots { file, out_vis }) => {
+            let (frames, _) = load_image_frames(&file)?;
+            if let Some(vis_path) = out_vis {
+                let vis = render_yellow_dots_heatmap(&frames[0]);
+                vis.save(&vis_path)?;
+                println!("Saved amplified yellow-dot map to {}", vis_path.display());
+            }
+            if let Some(mic) = detect_printer_tracking_dots(&frames[0]) {
+                println!(
+                    "MIC Decoded: {} (origin=({}, {}), step={}x{})",
+                    mic.formatted, mic.origin_x, mic.origin_y, mic.step_x, mic.step_y
+                );
+                println!(
+                    "  Time: {:02}:{:02} | Date: {:02}/{:02}/{:04} | Serial: {}",
+                    mic.hour, mic.minute, mic.day, mic.month, mic.year, mic.serial
+                );
+            } else {
+                println!("No 15x8 Xerox DocuColor yellow tracking dot grid detected.");
             }
         }
         Some(Commands::Entropy { file, window }) => {
@@ -887,12 +1081,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }) => {
             let loaded = load_wav_data(&wav)?;
             println!(
-                "WAV: {} Hz | {} ch | {} bits/sample | {} mono samples",
+                "Audio [{}]: {} Hz | {} ch | {} bits/sample | {} mono samples ({:.2}s)",
+                loaded.container_format,
                 loaded.sample_rate,
                 loaded.channels,
                 loaded.bits_per_sample,
-                loaded.mono.len()
+                loaded.mono.len(),
+                loaded.mono.len() as f32 / loaded.sample_rate.max(1) as f32
             );
+            for note in &loaded.raw_findings {
+                println!("  [AUDIO AUDIT] {note}");
+            }
             let lr_rms = (loaded.diff_lr.iter().map(|v| v * v).sum::<f32>()
                 / loaded.diff_lr.len().max(1) as f32)
                 .sqrt();
@@ -1143,6 +1342,124 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 None => println!("Checked {} passphrases; none unlocked steghide.", words.len()),
             }
+        }
+        Some(Commands::EncodeImage {
+            secret,
+            secret_file,
+            cover,
+            method,
+            bits,
+            order,
+            seed,
+            xor,
+            keyword,
+            out,
+        }) => {
+            let payload = if let Some(ref p) = secret_file {
+                std::fs::read(p)?
+            } else if let Some(ref s) = secret {
+                s.as_bytes().to_vec()
+            } else {
+                return Err("Provide --secret or --secret-file".into());
+            };
+            let existing_raw = cover.as_ref().and_then(|p| std::fs::read(p).ok());
+            let cover_img = if let Some(ref p) = cover {
+                load_image_frames(p)?.0.into_iter().next().ok_or("No image frames")?
+            } else {
+                generate_cover_image(512, 512)
+            };
+            let xor_key = xor.as_deref().and_then(|t| {
+                let s = t.trim().strip_prefix("0x").or_else(|| t.trim().strip_prefix("0X")).unwrap_or(t.trim());
+                u8::from_str_radix(s, 16).ok().or_else(|| t.trim().parse::<u8>().ok())
+            });
+            match method.to_ascii_lowercase().as_str() {
+                "lsb" => {
+                    let (r_mask, g_mask, b_mask, a_mask) = parse_bits_arg(&bits);
+                    let cfg = LsbConfig {
+                        r_mask,
+                        g_mask,
+                        b_mask,
+                        a_mask,
+                        channel_order: parse_channel_order(&order),
+                        ..LsbConfig::default()
+                    };
+                    let stego = embed_image_lsb(
+                        &cover_img,
+                        &payload,
+                        &cfg,
+                        seed.as_deref(),
+                        xor_key,
+                        secret_file.is_none(),
+                    )?;
+                    stego.save(&out)?;
+                }
+                "text" | "ztxt" => {
+                    let raw = embed_png_metadata_chunk(
+                        &cover_img,
+                        existing_raw.as_deref(),
+                        &keyword,
+                        &String::from_utf8_lossy(&payload),
+                        method.eq_ignore_ascii_case("ztxt"),
+                    )?;
+                    std::fs::write(&out, raw)?;
+                }
+                "eof" => {
+                    let raw = embed_trailing_payload(&cover_img, existing_raw.as_deref(), &payload)?;
+                    std::fs::write(&out, raw)?;
+                }
+                _ => return Err(format!("Unknown image encode method '{method}'. Use lsb|text|ztxt|eof").into()),
+            }
+            println!("Encoded {} B ({method}) -> {}", payload.len(), out.display());
+        }
+        Some(Commands::EncodeText {
+            secret,
+            cover,
+            method,
+            out,
+        }) => {
+            let encoded = match method.to_ascii_lowercase().as_str() {
+                "zw" | "zerowidth" => {
+                    encode_text_zero_width(cover.as_deref().unwrap_or(""), &secret)
+                }
+                "snow" => encode_text_snow(cover.as_deref().unwrap_or(""), &secret),
+                "homoglyph" | "dump" => {
+                    encode_text_steg_of_the_dump(&secret, cover.as_deref())?
+                }
+                _ => return Err(format!("Unknown text encode method '{method}'. Use zw|snow|homoglyph").into()),
+            };
+            if let Some(p) = out {
+                std::fs::write(&p, encoded.as_bytes())?;
+                println!("Saved text stego ({} B) to {}", encoded.len(), p.display());
+            } else {
+                println!("{encoded}");
+            }
+        }
+        Some(Commands::EncodeAudio {
+            secret,
+            method,
+            cover,
+            reverse,
+            lsb_bits,
+            out,
+        }) => {
+            let cover_wav = match cover {
+                Some(ref p) => Some(load_wav_data(p)?),
+                None => None,
+            };
+            let wav = match method.to_ascii_lowercase().as_str() {
+                "spec" | "spectrogram" => generate_spectrogram_text_audio(&secret, 44100, reverse),
+                "morse" => generate_morse_audio(&secret, 800.0, 60, 16000),
+                "dtmf" => generate_dtmf_audio(&secret, 110, 70, 16000),
+                "lsb" => embed_wav_lsb(cover_wav.as_ref(), secret.as_bytes(), lsb_bits)?,
+                _ => return Err(format!("Unknown audio encode method '{method}'. Use spec|morse|dtmf|lsb").into()),
+            };
+            write_pcm_wav(&wav, &out)?;
+            println!(
+                "Generated {} -> {} ({:.2}s)",
+                wav.container_format,
+                out.display(),
+                wav.mono.len() as f32 / wav.sample_rate.max(1) as f32
+            );
         }
     }
 

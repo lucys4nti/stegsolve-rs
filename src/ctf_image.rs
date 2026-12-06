@@ -190,6 +190,9 @@ pub fn hilbert_d2xy(n: u32, mut d: u32) -> (u32, u32) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelTraversal {
     RowMajor,
+    RowStep2,
+    RowStep3,
+    RowStep4,
     ColumnMajor,
     ZigZag,
     SpiralInward,
@@ -202,6 +205,9 @@ impl PixelTraversal {
     pub fn label(&self) -> String {
         match self {
             Self::RowMajor => "Row-Major (Top->Bottom)".to_string(),
+            Self::RowStep2 => "Row-Major Stride 2 (Every 2nd Pixel)".to_string(),
+            Self::RowStep3 => "Row-Major Stride 3 (Every 3rd Pixel)".to_string(),
+            Self::RowStep4 => "Row-Major Stride 4 (Every 4th Pixel)".to_string(),
             Self::ColumnMajor => "Column-Major (Left->Right)".to_string(),
             Self::ZigZag => "Serpentine ZigZag (L->R, R->L)".to_string(),
             Self::SpiralInward => "Clockwise Inward Spiral".to_string(),
@@ -214,6 +220,9 @@ impl PixelTraversal {
     pub fn from_name(name: &str, seed: u64) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "row" | "row-major" => Some(Self::RowMajor),
+            "step2" | "stride2" => Some(Self::RowStep2),
+            "step3" | "stride3" => Some(Self::RowStep3),
+            "step4" | "stride4" => Some(Self::RowStep4),
             "col" | "col-major" | "column" => Some(Self::ColumnMajor),
             "zigzag" | "serpentine" => Some(Self::ZigZag),
             "spiral" => Some(Self::SpiralInward),
@@ -244,6 +253,16 @@ pub fn generate_traversal_coords(
                         break 'outer;
                     }
                 }
+            }
+        }
+        PixelTraversal::RowStep2 | PixelTraversal::RowStep3 | PixelTraversal::RowStep4 => {
+            let step = match traversal {
+                PixelTraversal::RowStep2 => 2usize,
+                PixelTraversal::RowStep3 => 3usize,
+                _ => 4usize,
+            };
+            for idx in (0..total).step_by(step).take(cap) {
+                coords.push(((idx % w as usize) as u32, (idx / w as usize) as u32));
             }
         }
         PixelTraversal::ColumnMajor => {

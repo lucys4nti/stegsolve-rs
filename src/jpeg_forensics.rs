@@ -11,6 +11,16 @@ pub struct JpegMarkerInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct EmbeddedJpegThumbnail {
+    pub depth: usize,
+    pub offset_in_parent: usize,
+    pub com_comments: Vec<String>,
+    pub exif_notes: Vec<String>,
+    pub dimensions: Option<(u16, u16)>,
+    pub raw_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub struct JpegForensicsReport {
     pub markers: Vec<JpegMarkerInfo>,
     pub com_comments: Vec<String>,
@@ -20,6 +30,7 @@ pub struct JpegForensicsReport {
     pub embedded_eoi_count: usize,
     pub exif: Option<ExifSummary>,
     pub xmp_notes: Vec<String>,
+    pub embedded_thumbnails: Vec<EmbeddedJpegThumbnail>,
 }
 
 pub fn is_jpeg(raw: &[u8]) -> bool {
@@ -46,7 +57,40 @@ fn marker_name(code: u8) -> String {
 }
 
 pub fn analyze_jpeg(raw: &[u8]) -> Option<JpegForensicsReport> {
-    if !is_jpeg(raw) {
+    analyze_jpeg_with_depth(raw, 0)
+}
+
+fn find_sof_dims(raw: &[u8]) -> Option<(u16, u16)> {
+    let mut p = 2usize;
+    while p + 9 <= raw.len() {
+        if raw[p] != 0xFF {
+            p += 1;
+            continue;
+        }
+        let code = raw[p + 1];
+        if (0xC0..=0xC2).contains(&code) && p + 9 <= raw.len() {
+            let h = u16::from_be_bytes([raw[p + 5], raw[p + 6]]);
+            let w = u16::from_be_bytes([raw[p + 7], raw[p + 8]]);
+            return Some((w, h));
+        }
+        if matches!(code, 0xD8 | 0xD9 | 0x00) || (0xD0..=0xD7).contains(&code) {
+            p += 2;
+            continue;
+        }
+        if p + 4 > raw.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([raw[p + 2], raw[p + 3]]) as usize;
+        if seg_len < 2 {
+            break;
+        }
+        p += 2 + seg_len;
+    }
+    None
+}
+
+fn analyze_jpeg_with_depth(raw: &[u8], depth: usize) -> Option<JpegForensicsReport> {
+    if !is_jpeg(raw) || depth > 5 {
         return None;
     }
 
@@ -57,6 +101,7 @@ pub fn analyze_jpeg(raw: &[u8]) -> Option<JpegForensicsReport> {
     let mut post_eoi_offset = None;
     let mut exif: Option<ExifSummary> = None;
     let mut xmp_notes = Vec::new();
+    let mut embedded_thumbnails = Vec::new();
 
     markers.push(JpegMarkerInfo {
         offset: 0,
@@ -115,10 +160,62 @@ pub fn analyze_jpeg(raw: &[u8]) -> Option<JpegForensicsReport> {
                 note = format!("Comment: {s}");
             }
             0xE0..=0xEF => {
-                text_stego_hits.extend(detect_text_stego(payload));
+                // Only inspect text-like APP segments to avoid binary ICC/EXIF homoglyph false positives
+                if payload.iter().filter(|&&b| b >= 0x20 || matches!(b, b'\n' | b'\r' | b'\t')).count() * 4 >= payload.len().saturating_mul(3) {
+                    text_stego_hits.extend(detect_text_stego(payload));
+                }
                 if payload.starts_with(b"Exif\0\0") || payload.starts_with(b"II*\0") || payload.starts_with(b"MM\0*") {
                     if let Some(parsed) = parse_exif_bytes(payload) {
                         note = format!("EXIF ({} tags)", parsed.tags.len());
+                        // Extract nested EXIF thumbnail (0x0201 offset, 0x0202 length) relative to TIFF header
+                        let tiff_base = if payload.starts_with(b"Exif\0\0") { 6usize } else { 0usize };
+                        let thumb_off = parsed
+                            .tags
+                            .iter()
+                            .find(|t| t.tag_id == 0x0201)
+                            .and_then(|t| t.value.trim().parse::<usize>().ok());
+                        let thumb_len = parsed
+                            .tags
+                            .iter()
+                            .find(|t| t.tag_id == 0x0202)
+                            .and_then(|t| t.value.trim().parse::<usize>().ok());
+                        let thumb_slice_opt = match (thumb_off, thumb_len) {
+                            (Some(off), Some(len))
+                                if tiff_base + off + len <= payload.len()
+                                    && payload[tiff_base + off..].starts_with(b"\xFF\xD8\xFF") =>
+                            {
+                                Some((tiff_base + off, &payload[tiff_base + off..tiff_base + off + len]))
+                            }
+                            _ => payload
+                                .windows(3)
+                                .position(|w| w == b"\xFF\xD8\xFF")
+                                .map(|s| (s, &payload[s..])),
+                        };
+                        if depth < 5 {
+                            if let Some((rel_off, sub)) = thumb_slice_opt {
+                                if let Some(nested) = analyze_jpeg_with_depth(sub, depth + 1) {
+                                    let mut exif_notes = Vec::new();
+                                    if let Some(ref nex) = nested.exif {
+                                        for (k, v) in crate::exif_parser::format_exif_highlights(nex) {
+                                            exif_notes.push(format!("{k}: {v}"));
+                                        }
+                                    }
+                                    for xn in &nested.xmp_notes {
+                                        exif_notes.push(format!("XMP: {xn}"));
+                                    }
+                                    let nested_children = nested.embedded_thumbnails.clone();
+                                    embedded_thumbnails.push(EmbeddedJpegThumbnail {
+                                        depth: depth + 1,
+                                        offset_in_parent: pos + 4 + rel_off,
+                                        com_comments: nested.com_comments,
+                                        exif_notes,
+                                        dimensions: find_sof_dims(sub),
+                                        raw_bytes: sub.to_vec(),
+                                    });
+                                    embedded_thumbnails.extend(nested_children);
+                                }
+                            }
+                        }
                         if exif.is_none() {
                             exif = Some(parsed);
                         }
@@ -230,6 +327,7 @@ pub fn analyze_jpeg(raw: &[u8]) -> Option<JpegForensicsReport> {
         embedded_eoi_count,
         exif,
         xmp_notes,
+        embedded_thumbnails,
     })
 }
 
