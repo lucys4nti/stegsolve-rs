@@ -1,4 +1,5 @@
 use crate::crypto_carve::{ascii_preview, try_zlib_decompress, try_zlib_decompress_with_consumed};
+use crate::exif_parser::{ExifSummary, extract_xmp_notes, format_exif_highlights, parse_exif_bytes};
 use flate2::read::ZlibDecoder;
 use image::{Rgba, RgbaImage};
 use rayon::prelude::*;
@@ -65,6 +66,8 @@ pub struct PngForensicsReport {
     pub filter_bitstream_ascii: Option<String>,
     pub filter_raw_ascii: Option<String>,
     pub apng_frames_count: usize,
+    pub exif: Option<ExifSummary>,
+    pub text_notes: Vec<String>,
 }
 
 pub fn is_png(raw: &[u8]) -> bool {
@@ -83,6 +86,8 @@ pub fn analyze_png(raw: &[u8]) -> Option<PngForensicsReport> {
     let mut plte_entries = Vec::new();
     let mut idat_concat = Vec::new();
     let mut apng_frames_count = 0usize;
+    let mut exif: Option<ExifSummary> = None;
+    let mut text_notes = Vec::new();
 
     while pos + 12 <= raw.len() {
         let length = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
@@ -132,14 +137,20 @@ pub fn analyze_png(raw: &[u8]) -> Option<PngForensicsReport> {
                 idat_concat.extend_from_slice(data);
             }
             "tEXt" => {
-                decoded_note = Some(ascii_preview(data).replace('\0', " = "));
+                let s = ascii_preview(data).replace('\0', " = ");
+                text_notes.push(format!("tEXt: {s}"));
+                decoded_note = Some(s);
             }
             "zTXt" => {
                 if let Some(nul) = data.iter().position(|&b| b == 0) {
                     let kw = String::from_utf8_lossy(&data[..nul]);
                     if data.len() > nul + 2 {
                         if let Some(inflated) = try_zlib_decompress(&data[nul + 2..]) {
-                            decoded_note = Some(format!("{kw} = {}", ascii_preview(&inflated)));
+                            let s = format!("{kw} = {}", ascii_preview(&inflated));
+                            if !kw.starts_with("Raw profile type ") {
+                                text_notes.push(format!("zTXt: {s}"));
+                            }
+                            decoded_note = Some(s);
                         } else {
                             decoded_note = Some(format!("{kw} (zlib failed)"));
                         }
@@ -163,8 +174,34 @@ pub fn analyze_png(raw: &[u8]) -> Option<PngForensicsReport> {
                         }
                     }
                     if decoded_note.is_none() {
-                        decoded_note = Some(format!("{kw}: {}", ascii_preview(data)));
+                        let s = format!("{kw}: {}", ascii_preview(data));
+                        decoded_note = Some(s);
                     }
+                    for xnote in extract_xmp_notes(data) {
+                        text_notes.push(format!("iTXt XMP: {xnote}"));
+                    }
+                    if let Some(ref dn) = decoded_note {
+                        if !kw.starts_with("XML:com.adobe.xmp") {
+                            text_notes.push(format!("iTXt: {dn}"));
+                        }
+                    }
+                }
+            }
+            "eXIf" => {
+                if let Some(parsed) = parse_exif_bytes(data) {
+                    let hi = format_exif_highlights(&parsed);
+                    let summary = if hi.is_empty() {
+                        format!("{} EXIF tags", parsed.tags.len())
+                    } else {
+                        hi.iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    };
+                    decoded_note = Some(summary);
+                    exif = Some(parsed);
+                } else {
+                    decoded_note = Some(format!("EXIF preview: {}", ascii_preview(data)));
                 }
             }
             "fcTL" => {
@@ -293,6 +330,8 @@ pub fn analyze_png(raw: &[u8]) -> Option<PngForensicsReport> {
         filter_bitstream_ascii,
         filter_raw_ascii,
         apng_frames_count,
+        exif,
+        text_notes,
     })
 }
 

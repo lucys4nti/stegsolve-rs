@@ -12,6 +12,7 @@ use crate::engine::{
     CombineOp, FileAudit, LsbConfig, PlaneMode, auto_scan_lsb, combine_images, extract_lsb_bytes,
     extract_printable_runs, load_image_frames, load_image_frames_from_bytes, render_plane,
 };
+use crate::exif_parser::format_exif_highlights;
 use crate::jpeg_dct::{JpegDctStats, decode_and_audit_jpeg_dct, extract_jsteg_ac_lsb};
 use crate::png_forensics::{
     PngForensicsReport, analyze_png, bruteforce_ihdr_dimensions, recover_indexed_png_views,
@@ -805,6 +806,50 @@ impl eframe::App for StegSolveApp {
                             ui.label("Trailing bytes after EOF: 0");
                         }
 
+                        if let Some(ref png) = audit.png_report {
+                            if png.exif.is_some() || !png.text_notes.is_empty() {
+                                ui.separator();
+                                ui.strong("EXIF / PNG Metadata:");
+                                for tn in png.text_notes.iter().take(6) {
+                                    ui.colored_label(egui::Color32::from_rgb(34, 197, 94), tn);
+                                }
+                                if let Some(ref ex) = png.exif {
+                                    for (k, v) in format_exif_highlights(ex) {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(34, 197, 94),
+                                            format!("{k}: {v}"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref jpg) = audit.jpeg_report {
+                            if jpg.exif.is_some() || !jpg.com_comments.is_empty() || !jpg.xmp_notes.is_empty() {
+                                ui.separator();
+                                ui.strong("EXIF / JPEG Metadata:");
+                                for c in &jpg.com_comments {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(34, 197, 94),
+                                        format!("COM: {c}"),
+                                    );
+                                }
+                                for xn in &jpg.xmp_notes {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(34, 197, 94),
+                                        format!("XMP: {xn}"),
+                                    );
+                                }
+                                if let Some(ref ex) = jpg.exif {
+                                    for (k, v) in format_exif_highlights(ex) {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(34, 197, 94),
+                                            format!("{k}: {v}"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
                         if !audit.chi_square.is_empty() {
                             ui.separator();
                             ui.strong("Chi-Square LSB Anomaly Detector:");
@@ -1006,6 +1051,19 @@ impl eframe::App for StegSolveApp {
                             }
                         }
 
+                        if let Some(ref ex) = rep.exif {
+                            ui.separator();
+                            ui.strong(format!("PNG eXIf Tags ({}):", ex.tags.len()));
+                            for t in &ex.tags {
+                                ui.monospace(format!("[{}] {}: {}", t.ifd, t.name, t.value));
+                            }
+                            if let Some((lat, lon)) = ex.gps_decimal {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(34, 197, 94),
+                                    format!("GPS: {lat:.6}, {lon:.6}"),
+                                );
+                            }
+                        }
                         ui.separator();
                         let mut carve_chunk: Option<(String, Vec<u8>)> = None;
                         ui.collapsing(format!("All Chunks ({})", rep.chunks.len()), |ui| {
@@ -1054,6 +1112,25 @@ impl eframe::App for StegSolveApp {
                                 egui::Color32::from_rgb(245, 158, 11),
                                 format!("[Post-EOI {}] {}: {}", hit.kind, hit.details, hit.preview),
                             );
+                        }
+                        for xn in &jpg.xmp_notes {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(34, 197, 94),
+                                format!("XMP: {xn}"),
+                            );
+                        }
+                        if let Some(ref ex) = jpg.exif {
+                            ui.separator();
+                            ui.strong(format!("JPEG EXIF Tags ({}):", ex.tags.len()));
+                            for t in &ex.tags {
+                                ui.monospace(format!("[{}] {}: {}", t.ifd, t.name, t.value));
+                            }
+                            if let Some((lat, lon)) = ex.gps_decimal {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(34, 197, 94),
+                                    format!("GPS: {lat:.6}, {lon:.6}"),
+                                );
+                            }
                         }
                         ui.collapsing(format!("All JPEG Markers ({})", jpg.markers.len()), |ui| {
                             for m in &jpg.markers {

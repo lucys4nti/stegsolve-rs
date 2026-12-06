@@ -3,6 +3,7 @@ mod audio_digital;
 mod crypto_carve;
 mod ctf_image;
 mod engine;
+mod exif_parser;
 mod gui;
 mod jpeg_dct;
 mod jpeg_forensics;
@@ -433,6 +434,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if png.apng_frames_count > 0 {
                     println!("APNG fcTL frames detected: {}", png.apng_frames_count);
                 }
+                for note in &png.text_notes {
+                    println!("  [PNG Metadata] {note}");
+                }
+                if let Some(ref ex) = png.exif {
+                    println!("PNG eXIf Metadata ({} tags):", ex.tags.len());
+                    for t in &ex.tags {
+                        println!("  [{}] {}: {}", t.ifd, t.name, t.value);
+                    }
+                    if let Some((lat, lon)) = ex.gps_decimal {
+                        println!("  [GPS] Coordinates: {lat:.6}, {lon:.6}");
+                    }
+                }
             }
 
             if let Some(ref jpg) = jpeg_rep {
@@ -455,6 +468,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 for ts in &jpg.text_stego_hits {
                     println!("  [JPEG TextStego {} ({})]: {}", ts.kind, ts.mapping, ts.decoded);
+                }
+                for xn in &jpg.xmp_notes {
+                    println!("  [JPEG XMP] {xn}");
+                }
+                if let Some(ref ex) = jpg.exif {
+                    println!("JPEG EXIF Metadata ({} tags):", ex.tags.len());
+                    for t in &ex.tags {
+                        println!("  [{}] {}: {}", t.ifd, t.name, t.value);
+                    }
+                    if let Some((lat, lon)) = ex.gps_decimal {
+                        println!("  [GPS] Coordinates: {lat:.6}, {lon:.6}");
+                    }
                 }
                 if let Ok(raw_jpg) = std::fs::read(&file) {
                     if let Ok((dump, stats)) = decode_and_audit_jpeg_dct(&raw_jpg) {

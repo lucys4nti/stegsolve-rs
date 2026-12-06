@@ -1,4 +1,5 @@
 use crate::crypto_carve::{CarvedHit, ascii_preview, scan_magic_signatures};
+use crate::exif_parser::{ExifSummary, extract_xmp_notes, parse_exif_bytes};
 use crate::ultimate_stego::{TextStegoHit, detect_text_stego};
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,8 @@ pub struct JpegForensicsReport {
     pub post_eoi_hits: Vec<CarvedHit>,
     pub text_stego_hits: Vec<TextStegoHit>,
     pub embedded_eoi_count: usize,
+    pub exif: Option<ExifSummary>,
+    pub xmp_notes: Vec<String>,
 }
 
 pub fn is_jpeg(raw: &[u8]) -> bool {
@@ -52,6 +55,8 @@ pub fn analyze_jpeg(raw: &[u8]) -> Option<JpegForensicsReport> {
     let mut dqt_raw_bytes = Vec::new();
     let mut text_stego_hits = Vec::new();
     let mut post_eoi_offset = None;
+    let mut exif: Option<ExifSummary> = None;
+    let mut xmp_notes = Vec::new();
 
     markers.push(JpegMarkerInfo {
         offset: 0,
@@ -110,9 +115,29 @@ pub fn analyze_jpeg(raw: &[u8]) -> Option<JpegForensicsReport> {
                 note = format!("Comment: {s}");
             }
             0xE0..=0xEF => {
-                let txt = ascii_preview(&payload[..payload.len().min(96)]);
                 text_stego_hits.extend(detect_text_stego(payload));
-                note = format!("Payload: {txt}");
+                if payload.starts_with(b"Exif\0\0") || payload.starts_with(b"II*\0") || payload.starts_with(b"MM\0*") {
+                    if let Some(parsed) = parse_exif_bytes(payload) {
+                        note = format!("EXIF ({} tags)", parsed.tags.len());
+                        if exif.is_none() {
+                            exif = Some(parsed);
+                        }
+                    } else {
+                        note = format!("EXIF payload ({} B)", payload.len());
+                    }
+                } else if payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0") {
+                    let xnotes = extract_xmp_notes(payload);
+                    note = if xnotes.is_empty() {
+                        format!("XMP ({} B)", payload.len())
+                    } else {
+                        let joined = xnotes.join(" | ");
+                        xmp_notes.extend(xnotes);
+                        format!("XMP: {joined}")
+                    };
+                } else {
+                    let txt = ascii_preview(&payload[..payload.len().min(96)]);
+                    note = format!("Payload: {txt}");
+                }
             }
             0xDB => {
                 // DQT: precision_id byte + 64 or 128 table entries
@@ -203,6 +228,8 @@ pub fn analyze_jpeg(raw: &[u8]) -> Option<JpegForensicsReport> {
         post_eoi_hits,
         text_stego_hits,
         embedded_eoi_count,
+        exif,
+        xmp_notes,
     })
 }
 
